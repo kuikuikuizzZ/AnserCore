@@ -1,3 +1,4 @@
+# 测试加中文
 name: "Nix Flake Check"
 on:
   pull_request:
