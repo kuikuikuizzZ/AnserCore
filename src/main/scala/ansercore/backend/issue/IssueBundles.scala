@@ -3,6 +3,8 @@
  */
 package ansercore.backend.issue
 
+import ansercore.frontend.ftq.FTQPtr
+
 import chisel3._
 import chisel3.util._
 
@@ -84,7 +86,7 @@ class ScheduleRequest(val params: BundleParams) extends Bundle {
   val pdest                      = UInt(params.physicalRegWidth.W)
   val intWen                     = Bool(); val fpWen                         = Bool()
   val commitSelfFlush            = Bool()
-  val ftqPtr                     = new FtqPtr(params)
+  val ftqPtr                     = new FTQPtr
   val ftqOffset                  = UInt(params.ftqOffsetWidth.W)
   val robUopIdx                  = UInt(params.uop.uopIndexWidth.W)
   val lqIdx                      = UInt(params.queueIndexWidth.W); val sqIdx = UInt(params.queueIndexWidth.W)
@@ -137,7 +139,7 @@ class IssuePayload(val params: BundleParams, val iq: IssueQueueParams = IssuePar
   val lqIndex         = Option.when(iq.isMem)(UInt(params.queueIndexWidth.W))
   val sqIndex         = Option.when(iq.isMem)(UInt(params.queueIndexWidth.W))
 
-  def ftqPtr: FtqPtr                     = anchor.map(_.ftqPtr).getOrElse(0.U.asTypeOf(new FtqPtr(params)))
+  def ftqPtr: FTQPtr                     = anchor.map(_.ftqPtr).getOrElse(0.U.asTypeOf(new FTQPtr))
   def ftqOffset: UInt                    = anchor.map(_.ftqOffset).getOrElse(0.U(params.ftqOffsetWidth.W))
   def instIsRvc: Bool                    = isRvcField.getOrElse(false.B)
   def lqIdx: UInt                        = lqIndex.getOrElse(0.U(params.queueIndexWidth.W))

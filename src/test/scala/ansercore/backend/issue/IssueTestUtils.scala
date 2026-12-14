@@ -7,6 +7,8 @@ object IssueTestUtils {
 
   /** Initialize input aggregates without depending on incidental payload fields. */
   def zero(data: Data): Unit = data match {
+    case value: ansercore.frontend.FrontendExcept.Type  => value.poke(ansercore.frontend.FrontendExcept.none)
+    case value: ansercore.BackendFetchAction.Type       => value.poke(ansercore.BackendFetchAction.replayInst)
     case value: ansercore.mem.AnsMemFeedbackAction.Type => value.poke(ansercore.mem.AnsMemFeedbackAction.retryIq)
     case value: Bool                                    => value.poke(false.B)
     case value: UInt                                    => value.poke(0.U)

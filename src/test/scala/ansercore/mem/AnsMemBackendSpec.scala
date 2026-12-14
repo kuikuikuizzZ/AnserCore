@@ -1,5 +1,7 @@
 package ansercore.mem
 
+import ansercore.frontend.ifu.ibuffer.InstPacket
+
 import chisel3._
 import chisel3.util._
 import chiseltest._
@@ -15,30 +17,27 @@ import ansercore.backend.issue.{IssueParams, IssueTestUtils}
 class AnsMemBackendHarness extends Module {
   val p       = BundleParams()
   val io      = IO(new Bundle {
-    val ftqPublish    = Flipped(Decoupled(new ansercore.backend.datapath.FtqBlock(p)))
-    val ftqRestartPtr = Output(Valid(new FtqPtr(p)))
-    val redirect      = Output(Valid(new ansercore.backend.rob.RobFlushInfo(p)))
-    val in            = Vec(p.renameWidth, Flipped(Decoupled(new StaticInst(p))))
-    val script        = Input(Vec(p.loadPipelineWidth, new LoadScript(p)))
-    val storeRetry    = Input(Bool())
-    val storeData     = Output(Valid(UInt(p.xlen.W)))
-    val feedback      = Output(new AnsMemFeedbackPorts(p))
-    val attempts      = Output(Vec(p.loadPipelineWidth, Bool()))
-    val debug         = Output(new BackendDebugIO(p))
+    val predQuery  = Vec(5, new ansercore.frontend.FTQPredQueryIO)
+    val redirect   = Output(Valid(new ansercore.BackendRedirect))
+    val in         = Vec(p.renameWidth, Flipped(Decoupled(new InstPacket)))
+    val script     = Input(Vec(p.loadPipelineWidth, new LoadScript(p)))
+    val storeRetry = Input(Bool())
+    val storeData  = Output(Valid(UInt(p.xlen.W)))
+    val feedback   = Output(new AnsMemFeedbackPorts(p))
+    val attempts   = Output(Vec(p.loadPipelineWidth, Bool()))
+    val debug      = Output(new BackendDebugIO(p))
   })
   val backend = Module(new Backend(p))
   backend.io.platform                      := 0.U.asTypeOf(backend.io.platform)
-  backend.io.bootPc                        := 0.U.asTypeOf(backend.io.bootPc)
   backend.io.mem.nonSpecRequest.valid      := false.B
   backend.io.mem.nonSpecRequest.bits       := 0.U.asTypeOf(backend.io.mem.nonSpecRequest.bits)
   backend.io.mem.nonSpecDone               := 0.U.asTypeOf(backend.io.mem.nonSpecDone)
   backend.io.mem.maintenanceRequest.ready  := false.B
   backend.io.mem.maintenanceResponse.valid := false.B
   backend.io.mem.maintenanceResponse.bits  := 0.U.asTypeOf(backend.io.mem.maintenanceResponse.bits)
-  backend.io.ftqPublish                    <> io.ftqPublish
-  io.ftqRestartPtr                         := backend.io.ftqRestartPtr
-  io.redirect                              := backend.io.frontendRedirect
-  backend.io.in                            <> io.in
+  io.predQuery                             <> backend.io.frontend.predQuery
+  io.redirect                              := backend.io.frontend.redirect
+  backend.io.frontend.fromIFU              <> io.in
   io.debug                                 := backend.io.debug
   val mem   = backend.io.mem
   val loads = Seq.fill(p.loadPipelineWidth)(Module(new AnsLoadUnitStub(p)))
@@ -79,7 +78,7 @@ class AnsMemBackendSpec extends AnyFlatSpec with ChiselScalatestTester with Matc
   it should "retire a replayed load and its dependent store through real Dispatch and Scheduler wiring" in {
     test(new AnsMemBackendHarness).withAnnotations(Seq(VerilatorBackendAnnotation)) { d =>
       val ftq          =
-        new ansercore.backend.FtqTestDriver(d.io.ftqPublish, d.io.ftqRestartPtr, d.io.redirect, d.clock, d.io.in)
+        new ansercore.backend.FtqTestDriver(d.io.predQuery, d.io.redirect, d.clock)
       d.io.in.foreach { in => in.valid.poke(false.B); IssueTestUtils.zero(in.bits) }
       IssueTestUtils.zero(d.io.script); d.io.storeRetry.poke(true.B)
       for (script <- d.io.script) {
@@ -91,7 +90,7 @@ class AnsMemBackendSpec extends AnyFlatSpec with ChiselScalatestTester with Matc
       val instructions = Seq(BigInt("00003083", 16), BigInt("00708113", 16), BigInt("00203023", 16))
       for ((instr, lane) <- instructions.zipWithIndex) {
         val in = d.io.in(lane)
-        in.valid.poke(true.B); in.bits.instr.poke(instr.U);
+        in.valid.poke(true.B); in.bits.inst.poke(instr.U);
         ftq.anchor(in.bits, 0x1000 + lane * 4)
       }
       d.io.in(0).ready.expect(true.B); ftq.step(); d.io.in.foreach(_.valid.poke(false.B))

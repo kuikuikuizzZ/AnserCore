@@ -1,18 +1,21 @@
 package ansercore.backend.rob
 
+import ansercore.frontend.ftq.FTQPtr
+
 import chisel3._
 import chisel3.util._
 import ansercore.backend.Bundles._
 import ansercore.backend.exu.csr._
+import ansercore.BackendFetchAction
 
 /** One owned context; protocol messages below are combinational views. */
 class RobBoundaryContext(val params: BundleParams) extends Bundle {
   // Full ROB pointer including wrap: flush this position and every younger instruction.
-  // A post-retirement or empty-ROB boundary may point at an unoccupied position.
+  // An already established post-retirement boundary may point at an unoccupied position.
   val flushStartRobIdx = UInt(params.robIndexWidth.W)
   val cause            = UInt(6.W)
   val trapValue        = UInt(params.xlen.W)
-  val ftqPtr           = new FtqPtr(params)
+  val ftqPtr           = new FTQPtr
   val ftqOffset        = UInt(params.ftqOffsetWidth.W)
   val ftqValid         = Bool()
   val fault            = Bool()
@@ -24,7 +27,8 @@ class RobPendingBoundary(params: BundleParams) extends RobBoundaryContext(params
   val tvalIsPcRelative = Bool()
 }
 class RobBoundaryInfo(params: BundleParams)    extends RobBoundaryContext(params) {
-  val pc = UInt(params.pcWidth.W)
+  val pc               = UInt(params.pcWidth.W)
+  val resumeSequential = Bool()
 }
 class RobBoundary(val params: BundleParams)    extends Module                     {
   val io                = IO(new Bundle {
@@ -64,6 +68,11 @@ class RobBoundary(val params: BundleParams)    extends Module                   
   io.flush.bits.flushItself            := true.B
   io.flush.bits.replayInst             := savedBoundary.replay
   io.flush.bits.isInterrupt            := trapAccepted && acceptedInterrupt
+  io.flush.bits.fetchAction            := Mux(
+    savedBoundary.replay,
+    BackendFetchAction.replayInst,
+    Mux(trapAccepted || !savedBoundary.resumeSequential, BackendFetchAction.useTarget, BackendFetchAction.nextInst),
+  )
   io.trapResponse.ready                := boundaryValid && trapAccepted && io.flushAccepted
   when(io.capture.valid) {
     assert(!boundaryValid, "only one precise boundary may be outstanding")

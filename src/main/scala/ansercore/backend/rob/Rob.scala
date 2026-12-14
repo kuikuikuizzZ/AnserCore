@@ -278,57 +278,39 @@ class Rob(
   val walkEntries = VecInit(walkPtrs.map(ptr => walkBanks(ptr.bank)))
   val liveHead    = currentLine(commit.io.deqPtr.bank)
   io.pcQuery := commit.io.pcQuery
-  val pcSequential = RegEnable(commit.io.pcQuery.bits.successor, commit.io.pcQuery.valid)
-  val pcResponse   = io.pcResponse.valid
-  val resolvedPc   = io.pcResponse.bits
+  val pcResponse = io.pcResponse.valid
+  val resolvedPc = io.pcResponse.bits
   assert(pcResponse === RegNext(commit.io.pcQuery.valid, false.B), "retirement PC response must take exactly one cycle")
   boundaryPcPending := commit.io.boundary.valid
   val pendingContext = RegEnable(commit.io.boundary.bits, commit.io.boundary.valid)
-  val archNextPc     = RegInit(0.U.asTypeOf(Valid(UInt(params.pcWidth.W))))
-  when(io.bootPc.valid && !archNextPc.valid)(archNextPc := io.bootPc)
-  when(pcResponse && pcSequential) {
-    archNextPc.valid := true.B
-    archNextPc.bits  := resolvedPc
-  }
-  when(boundary.io.flush.valid && io.flushAccepted) {
-    archNextPc.valid := true.B
-    archNextPc.bits  := boundary.io.flush.bits.target
-  }
-  val emptyInterrupt = enqPtr.io.isEmpty && archNextPc.valid && io.csr.interrupt.valid &&
-    !recovering && !boundary.io.hasSavedBoundary && !boundaryPcPending && !pcResponse && !io.csr.criticalErrorState
-  boundary.io.capture.valid := boundaryPcPending
+  boundary.io.capture.valid                 := boundaryPcPending
   boundary.io.capture.bits.elements.foreach { case (name, data) =>
     pendingContext.elements.get(name).foreach(data := _)
   }
-  boundary.io.capture.bits.pc := resolvedPc
-  boundary.io.capture.bits.trapValue := Mux(
+  boundary.io.capture.bits.pc               := resolvedPc
+  boundary.io.capture.bits.resumeSequential := io.pcResponseIsSequential
+  boundary.io.capture.bits.trapValue        := Mux(
     pendingContext.tvalIsPcRelative,
     resolvedPc + pendingContext.trapValue,
     pendingContext.trapValue,
   )
-  when(emptyInterrupt) {
-    boundary.io.capture                       := 0.U.asTypeOf(boundary.io.capture)
-    boundary.io.capture.valid                 := true.B
-    boundary.io.capture.bits.flushStartRobIdx := commit.io.deqPtr.toUInt
-    boundary.io.capture.bits.pc               := archNextPc.bits
-  }
-  boundary.io.interrupt := io.csr.interrupt
-  io.csr.trapRequest <> boundary.io.trapRequest
-  boundary.io.trapResponse <> io.csr.trapResponse
-  boundary.io.flushAccepted := io.flushAccepted
-  io.preciseBoundaryPending := boundary.io.boundaryProtectionActive || commit.io.boundary.valid || boundaryPcPending
-  io.nonSpecHead.valid := liveHead.valid && liveHead.robIdx === commit.io.deqPtr.toUInt && liveHead.allEnqueued &&
+  boundary.io.interrupt                     := io.csr.interrupt
+  io.csr.trapRequest                        <> boundary.io.trapRequest
+  boundary.io.trapResponse                  <> io.csr.trapResponse
+  boundary.io.flushAccepted                 := io.flushAccepted
+  io.preciseBoundaryPending                 := boundary.io.boundaryProtectionActive || commit.io.boundary.valid || boundaryPcPending || redirectBroadcastPending
+  io.nonSpecHead.valid                      := liveHead.valid && liveHead.robIdx === commit.io.deqPtr.toUInt && liveHead.allEnqueued &&
     (!liveHead.needFlush || (exceptionGen.io.out.valid &&
       exceptionGen.io.out.bits.robIdx === commit.io.deqPtr.toUInt &&
       !exceptionGen.io.out.bits.exceptionBits.orR && !exceptionGen.io.out.bits.replayInst)) && !recovering && !boundary.io.boundaryProtectionActive && !boundaryPcPending
-  io.nonSpecHead.bits := commit.io.deqPtr.toUInt
-  exceptionGen.io.redirect := io.redirectIn
+  io.nonSpecHead.bits                       := commit.io.deqPtr.toUInt
+  exceptionGen.io.redirect                  := io.redirectIn
   for (i <- liveWb.indices) {
     exceptionGen.io.writeback(i).valid := liveWb(i).valid
     exceptionGen.io.writeback(i).bits.fromFull(liveWb(i).bits)
   }
-  exceptionGen.io.retireBase := commit.io.deqPtr.toUInt
-  exceptionGen.io.retireCount := commit.io.deqCount
+  exceptionGen.io.retireBase                := commit.io.deqPtr.toUInt
+  exceptionGen.io.retireCount               := commit.io.deqCount
 
   io.commits             := commit.io.commits
   io.commits.isWalk      := recoveryState === replaySurvivingMappings && !io.redirectIn.valid

@@ -80,7 +80,7 @@ class RobCommit(val params: BundleParams, val config: RobParams) extends Module 
   val flushStartRobIdx        = Mux(boundaryAfterRetirement, deqPtr + io.deqCount, deqPtr)
   val selected                = PriorityMux(io.retiredSlots.zipWithIndex.reverse.map { case (v, i) => v -> i.U })
   val anchor                  = Mux(io.deqCount.orR, entries(selected), head)
-  io.pcQuery.valid := io.deqCount.orR || fault || replay
+  io.pcQuery.valid := boundaryAfterRetirement || fault || replay
   io.pcQuery.bits.ftqPtr := anchor.ftqPtr
   io.pcQuery.bits.ftqOffset := anchor.ftqOffset
   io.pcQuery.bits.robIdx := Mux(io.deqCount.orR, identities(selected), headIdentity)

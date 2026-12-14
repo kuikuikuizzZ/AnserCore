@@ -1,5 +1,7 @@
 package ansercore.backend.decode
 
+import ansercore.frontend.ifu.ibuffer.InstPacket
+
 import chisel3._
 import chisel3.util.BitPat
 import chiseltest._
@@ -75,25 +77,24 @@ class DecodeSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers {
     state.cboInvalIllegal.poke(false.B)
   }
 
-  private def clearStatic(inst: StaticInst): Unit = {
-    inst.instr.poke(0.U)
-    inst.fetchFaultSecondHalf.poke(false.B)
+  private def clearStatic(inst: InstPacket): Unit = {
+    inst.inst.poke(0.U)
 
-    inst.exceptionBits.poke(0.U)
-    inst.isLastInFtqEntry.poke(false.B)
+    inst.except.poke(ansercore.frontend.FrontendExcept.none)
+    inst.isLastInFetchBlock.poke(false.B)
     inst.ftqPtr.value.poke(0.U)
     inst.ftqPtr.flag.poke(false.B)
-    inst.ftqOffset.poke(0.U)
+    inst.endOffset.poke(0.U)
   }
 
   private def driveUnit(dut: DecodeUnit, instruction: BigInt): Unit = {
-    dut.io.enq.ctrlFlow.instr.poke(instruction.U)
+    dut.io.enq.ctrlFlow.inst.poke(instruction.U)
 
-    dut.io.enq.ctrlFlow.exceptionBits.poke(0.U)
-    dut.io.enq.ctrlFlow.isLastInFtqEntry.poke(false.B)
+    dut.io.enq.ctrlFlow.except.poke(ansercore.frontend.FrontendExcept.none)
+    dut.io.enq.ctrlFlow.isLastInFetchBlock.poke(false.B)
     dut.io.enq.ctrlFlow.ftqPtr.value.poke(0.U)
     dut.io.enq.ctrlFlow.ftqPtr.flag.poke(false.B)
-    dut.io.enq.ctrlFlow.ftqOffset.poke(0.U)
+    dut.io.enq.ctrlFlow.endOffset.poke(0.U)
     clearCsr(dut.io.enq.fromCsr)
   }
 

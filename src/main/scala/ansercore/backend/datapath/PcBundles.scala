@@ -1,28 +1,19 @@
 package ansercore.backend.datapath
 
+import ansercore.frontend.ftq.FTQPtr
+
 import chisel3._
 import chisel3.util._
 import ansercore.backend.Bundles._
 
 class PcAnchor(val params: BundleParams) extends Bundle {
-  val ftqPtr    = new FtqPtr(params)
+  val ftqPtr    = new FTQPtr
   val ftqOffset = UInt(params.ftqOffsetWidth.W)
-}
-
-/** Published before any instruction in the block can enter the backend. */
-class FtqBlock(params: BundleParams) extends Bundle {
-  val ftqPtr          = new FtqPtr(params)
-  val base            = UInt(params.pcWidth.W)
-  val endOffset       = UInt(params.ftqOffsetWidth.W)
-  val endIsRvc        = Bool()
-  val endTaken        = Bool()
-  val predictedNextPc = UInt(params.pcWidth.W)
-  val fetchFaultOnly  = Bool()
 }
 
 class PcTargetReadPort(val params: BundleParams = BundleParams()) extends Bundle {
   val valid     = Input(Bool())
-  val ftqPtr    = Input(new FtqPtr(params))
+  val ftqPtr    = Input(new FTQPtr)
   val ftqOffset = Input(UInt(params.ftqOffsetWidth.W))
   val pc        = Output(UInt(params.pcWidth.W))
 }

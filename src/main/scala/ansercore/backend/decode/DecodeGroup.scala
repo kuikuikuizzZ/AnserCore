@@ -6,10 +6,12 @@
  */
 package ansercore.backend.decode
 
+import ansercore.frontend.ifu.ibuffer.InstPacket
+
 import chisel3._
 import chisel3.util._
 
-import ansercore.backend.Bundles.{BundleParams, DecodedInst, StaticInst}
+import ansercore.backend.Bundles.{BundleParams, DecodedInst}
 import ansercore.backend.exu.csr.CsrDecodeState
 
 /** Pure combinational decode group: one DecodeUnit per rename lane. */
@@ -19,7 +21,7 @@ class DecodeGroupIO(val params: BundleParams = BundleParams()) extends Bundle {
   /** Group transaction accepted by the Backend T1 register. */
   val accept = Input(Bool())
 
-  val in  = Vec(params.renameWidth, Flipped(Decoupled(new StaticInst(params))))
+  val in  = Vec(params.renameWidth, Flipped(Decoupled(new InstPacket)))
   val out = Vec(params.renameWidth, Output(new DecodedInst(params)))
 }
 
@@ -32,6 +34,12 @@ class DecodeGroup(val params: BundleParams = BundleParams()) extends Module {
   val decoders = Seq.fill(width)(Module(new DecodeUnit(params)))
 
   decoders.zipWithIndex.foreach { case (decoder, lane) =>
+    when(io.in(lane).valid) {
+      assert(
+        io.in(lane).bits.endOffset < ansercore.frontend.FrontendParameters.fetchBlockNumSlots.U,
+        "instruction end is outside the fetch block",
+      )
+    }
     decoder.io.enq.ctrlFlow := io.in(lane).bits
     decoder.io.enq.fromCsr  := io.fromCsr
     io.out(lane)            := decoder.io.deq.decodedInst
