@@ -3,6 +3,8 @@
  */
 package ansercore.backend.dispatch
 
+import ansercore.frontend.ftq.FTQPtr
+
 import chisel3._
 import chisel3.util._
 
@@ -19,7 +21,7 @@ class RobAdmission(val params: BundleParams) extends Bundle {
   val robIdx                     = UInt(params.robIndexWidth.W)
   val robUopIdx                  = UInt(params.uop.uopIndexWidth.W)
   val group                      = new ansercore.backend.RobGroupInfo(params.uop)
-  val ftqPtr                     = new FtqPtr(params)
+  val ftqPtr                     = new FTQPtr
   val lastOffset                 = UInt(params.ftqOffsetWidth.W)
   val lastIsRvc                  = Bool()
   val isControlFlow              = Bool()
@@ -79,7 +81,7 @@ class LsqAllocRequest(val params: BundleParams) extends Bundle {
   val robUopIdx                  = UInt(params.uop.uopIndexWidth.W)
   val allocate                   = UInt(2.W) // bit 0 LQ, bit 1 SQ
   val fuOpType                   = FuOpType()
-  val ftqPtr                     = new FtqPtr(params)
+  val ftqPtr                     = new FTQPtr
   val ftqOffset                  = UInt(params.ftqOffsetWidth.W)
   val pdest                      = UInt(params.physicalRegWidth.W)
   val intWen                     = Bool()

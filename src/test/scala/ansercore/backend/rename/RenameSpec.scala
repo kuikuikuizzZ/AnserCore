@@ -1,5 +1,7 @@
 package ansercore.backend.rename
 
+import ansercore.frontend.ifu.ibuffer.InstPacket
+
 import chisel3._
 import chisel3.util._
 import chiseltest._
@@ -12,7 +14,7 @@ class RenameSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers {
   private val params = BundleParams()
 
   private def zeroDecodedBits(bits: DecodedInst): Unit = {
-    bits.instr.poke(0.U)
+    bits.instr.poke(0x13.U)
     bits.fetchFaultSecondHalf.poke(false.B)
     bits.lastIsRvc.poke(false.B)
     bits.retireCount.poke(1.U)
@@ -44,14 +46,13 @@ class RenameSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers {
 
   private def zeroDecoded(dut: Rename, lane: Int): Unit = zeroDecodedBits(dut.io.in(lane).bits)
 
-  private def zeroStaticBits(bits: StaticInst): Unit = {
-    bits.instr.poke(0.U)
-    bits.fetchFaultSecondHalf.poke(false.B)
-    bits.exceptionBits.poke(0.U)
+  private def zeroStaticBits(bits: InstPacket): Unit = {
+    bits.inst.poke(0x13.U)
+    bits.except.poke(ansercore.frontend.FrontendExcept.none)
     bits.ftqPtr.flag.poke(false.B)
     bits.ftqPtr.value.poke(0.U)
-    bits.ftqOffset.poke(0.U)
-    bits.isLastInFtqEntry.poke(false.B)
+    bits.endOffset.poke(0.U)
+    bits.isLastInFetchBlock.poke(false.B)
   }
 
   private def deassertIn(dut: Rename): Unit =
@@ -433,14 +434,41 @@ class RenameSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers {
 
   behavior of "CompressUnit"
 
+  it should "use the next instruction length when comparing end-halfword positions" in {
+    test(new CompressUnit(params)) { d =>
+      for (lane <- 0 until params.renameWidth) {
+        zeroDecodedBits(d.io.in(lane).bits)
+        d.io.in(lane).valid.poke((lane < 2).B)
+        d.io.in(lane).bits.canRobCompress.poke(true.B)
+        d.io.in(lane).bits.fuType.poke(FuType.alu.U)
+      }
+      // Independent positions: C+C=(0,1), C+I=(0,2), I+C=(1,2), I+I=(1,3).
+      for (
+        (firstCompressed, secondCompressed, firstEnd, secondEnd) <-
+          Seq((true, true, 0, 1), (true, false, 0, 2), (false, true, 1, 2), (false, false, 1, 3))
+      ) {
+        d.io.in(0).bits.instr.poke((if (firstCompressed) 1 else 0x13).U)
+        d.io.in(0).bits.lastIsRvc.poke(firstCompressed.B)
+        d.io.in(0).bits.ftqOffset.poke(firstEnd.U); d.io.in(0).bits.commitFtqOffset.poke(firstEnd.U)
+        d.io.in(1).bits.instr.poke((if (secondCompressed) 1 else 0x13).U)
+        d.io.in(1).bits.lastIsRvc.poke(secondCompressed.B)
+        d.io.in(1).bits.ftqOffset.poke(secondEnd.U); d.io.in(1).bits.commitFtqOffset.poke(secondEnd.U)
+        d.io.out.instrSizes(0).expect(2.U)
+        d.io.in(1).bits.ftqPtr.flag.poke(true.B)
+        d.io.out.instrSizes(0).expect(1.U)
+        d.io.in(1).bits.ftqPtr.flag.poke(false.B)
+      }
+    }
+  }
+
   it should "compress contiguous lanes and stop at a fetch-block boundary" in {
     test(new CompressUnit(params)) { dut =>
       for (lane <- 0 until params.renameWidth) {
         dut.io.in(lane).valid.poke(true.B)
         zeroDecodedBits(dut.io.in(lane).bits)
 
-        dut.io.in(lane).bits.ftqOffset.poke((2 * lane).U)
-        dut.io.in(lane).bits.commitFtqOffset.poke((2 * lane).U)
+        dut.io.in(lane).bits.ftqOffset.poke((2 * lane + 1).U)
+        dut.io.in(lane).bits.commitFtqOffset.poke((2 * lane + 1).U)
         dut.io.in(lane).bits.canRobCompress.poke(true.B)
         dut.io.in(lane).bits.fuType.poke(FuType.alu.U)
       }
@@ -551,7 +579,9 @@ class RenameSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers {
         zeroDecodedBits(r.bits); r.valid.poke(true.B); r.bits.fuType.poke(FuType.alu.U)
         // Lane zero is a fused pair of compressed instructions (four bytes total).
         r.bits.lastIsRvc.poke((lane == 0).B)
-        r.bits.ftqOffset.poke((2 * lane).U); r.bits.commitFtqOffset.poke((if (lane == 0) 1 else 2 * lane).U)
+        r.bits.instr.poke((if (lane == 0) 1 else 0x13).U)
+        r.bits.ftqOffset.poke((if (lane == 0) 0 else 2 * lane + 1).U)
+        r.bits.commitFtqOffset.poke((2 * lane + 1).U)
         r.bits.canRobCompress.poke(true.B); r.bits.retireCount.poke((if (lane == 0) 2 else 1).U)
       }
       d.io.in(1).bits.isMove.poke(true.B)
@@ -571,8 +601,8 @@ class RenameSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers {
         d.io.in(lane).bits.canRobCompress.poke(true.B)
         d.io.in(lane).bits.fuType.poke(FuType.alu.U)
 
-        d.io.in(lane).bits.ftqOffset.poke((2 * lane).U)
-        d.io.in(lane).bits.commitFtqOffset.poke((2 * lane).U)
+        d.io.in(lane).bits.ftqOffset.poke((2 * lane + 1).U)
+        d.io.in(lane).bits.commitFtqOffset.poke((2 * lane + 1).U)
       }
       d.io.out.instrSizes(0).expect(4.U)
       for (fu <- Seq(FuType.brh, FuType.ldu, FuType.stu, FuType.csr, FuType.fence)) {

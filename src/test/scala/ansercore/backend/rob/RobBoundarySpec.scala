@@ -9,6 +9,23 @@ import ansercore.backend.issue.IssueTestUtils.zero
 
 class RobBoundarySpec extends AnyFlatSpec with ChiselScalatestTester with Matchers {
   behavior of "RobBoundary"
+  it should "carry a backend instruction-address fault without inventing a frontend exception encoding" in {
+    // Synthetic ROB protocol event, not an instruction executable with this core's IALIGN=16.
+    // ISA: manual/riscv-spec.html#norm:jump_misaligned_c_no_exception.
+    test(new RobBoundary(BundleParams())) { d =>
+      zero(d.io.capture); zero(d.io.interrupt); zero(d.io.trapResponse.bits)
+      d.io.trapResponse.valid.poke(false.B); d.io.trapRequest.ready.poke(false.B)
+      d.io.flushAccepted.poke(false.B)
+      d.io.capture.valid.poke(true.B); d.io.capture.bits.fault.poke(true.B)
+      d.io.capture.bits.cause.poke(0.U); d.io.capture.bits.pc.poke(0x1000.U)
+      d.io.capture.bits.trapValue.poke(0x2001.U); d.io.capture.bits.ftqValid.poke(true.B)
+      d.clock.step(); d.io.capture.valid.poke(false.B)
+      d.io.trapRequest.valid.expect(true.B); d.io.trapRequest.bits.isInterrupt.expect(false.B)
+      d.io.trapRequest.bits.cause.expect(0.U); d.io.trapRequest.bits.pc.expect(0x1000.U)
+      d.io.trapRequest.bits.trapValue.expect(0x2001.U)
+      d.clock.step(3); d.io.trapRequest.bits.trapValue.expect(0x2001.U)
+    }
+  }
   it should "preserve the flush boundary across trap backpressure and match the single trap response" in {
     test(new RobBoundary(BundleParams())) { d =>
       zero(d.io.capture)
@@ -44,6 +61,7 @@ class RobBoundarySpec extends AnyFlatSpec with ChiselScalatestTester with Matche
       d.io.trapResponse.bits.target.poke(0x8000.U)
       d.io.flush.bits.robIdx.expect(128.U)
       d.io.flush.bits.target.expect(0x8000.U)
+      d.io.flush.bits.fetchAction.expect(ansercore.BackendFetchAction.useTarget)
       d.clock.step(3)
       d.io.hasSavedBoundary.expect(true.B)
       d.io.flushAccepted.poke(true.B)
@@ -62,6 +80,7 @@ class RobBoundarySpec extends AnyFlatSpec with ChiselScalatestTester with Matche
       d.io.flushAccepted.poke(false.B)
       d.io.capture.valid.poke(true.B)
       d.io.capture.bits.pc.poke(0x1008.U)
+      d.io.capture.bits.resumeSequential.poke(true.B)
       d.io.capture.bits.flushStartRobIdx.poke(255.U)
 
       d.clock.step()
@@ -70,6 +89,7 @@ class RobBoundarySpec extends AnyFlatSpec with ChiselScalatestTester with Matche
       d.io.trapRequest.valid.expect(false.B)
       d.io.flush.valid.expect(true.B)
       d.io.flush.bits.target.expect(0x1008.U)
+      d.io.flush.bits.fetchAction.expect(ansercore.BackendFetchAction.nextInst)
     }
   }
   it should "reselect live candidates before acceptance and keep the accepted flush boundary through long stalls" in {

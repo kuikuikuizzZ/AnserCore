@@ -1,5 +1,7 @@
 package ansercore.backend
 
+import ansercore.frontend.ifu.ibuffer.InstPacket
+
 import chisel3._
 import chiseltest._
 import chiseltest.simulator.VerilatorBackendAnnotation
@@ -42,15 +44,14 @@ class CtrlBlockSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers
     state.cboInvalIllegal.poke(false.B)
   }
 
-  private def clearStatic(inst: StaticInst): Unit = {
-    inst.instr.poke(0.U)
-    inst.fetchFaultSecondHalf.poke(false.B)
+  private def clearStatic(inst: InstPacket): Unit = {
+    inst.inst.poke(0.U)
 
-    inst.exceptionBits.poke(0.U)
-    inst.isLastInFtqEntry.poke(false.B)
+    inst.except.poke(ansercore.frontend.FrontendExcept.none)
+    inst.isLastInFetchBlock.poke(false.B)
     inst.ftqPtr.value.poke(0.U)
     inst.ftqPtr.flag.poke(false.B)
-    inst.ftqOffset.poke(0.U)
+    inst.endOffset.poke(0.U)
   }
 
   private def clearWakeUp(w: IQWakeUpBundle): Unit = {
@@ -135,6 +136,8 @@ class CtrlBlockSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers
     dut.io.enqRob.canAcceptForDispatch.poke(false.B)
     dut.io.robPreciseBoundaryPending.poke(true.B)
     dut.io.robFlush.valid.poke(true.B)
+    dut.io.robFlush.bits.ftqValid.poke(true.B)
+    dut.io.robFlush.bits.fetchAction.poke(ansercore.BackendFetchAction.useTarget)
     dut.io.robFlush.bits.flushItself.poke(true.B)
     dut.io.robFlushAccepted.expect(true.B)
     dut.io.redirectOut.valid.expect(false.B)
@@ -161,11 +164,11 @@ class CtrlBlockSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers
   private def drive(dut: CtrlBlock, lane: Int, instr: BigInt, pc: Int = 0x1000): Unit = {
     dut.io.in(lane).valid.poke(true.B)
     clearStatic(dut.io.in(lane).bits)
-    dut.io.in(lane).bits.instr.poke(instr.U)
+    dut.io.in(lane).bits.inst.poke(instr.U)
 
-    dut.io.in(lane).bits.ftqPtr.value.poke(((pc >> 4) & 63).U)
-    dut.io.in(lane).bits.ftqPtr.flag.poke((((pc >> 10) & 1) != 0).B)
-    dut.io.in(lane).bits.ftqOffset.poke(((pc & 15) / 2).U)
+    dut.io.in(lane).bits.ftqPtr.value.poke(((pc >> 4) & 31).U)
+    dut.io.in(lane).bits.ftqPtr.flag.poke((((pc >> 9) & 1) != 0).B)
+    dut.io.in(lane).bits.endOffset.poke(((pc & 15) / 2 + (if ((instr & 3) == 3) 1 else 0)).U)
   }
 
   behavior of "CtrlBlock"
@@ -181,7 +184,7 @@ class CtrlBlockSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers
 
       dut.io.debug.renameInValid(0).expect(true.B)
       dut.io.debug.renameIn(0).instr.expect(addi.U)
-      dut.io.debug.renameIn(0).ftqOffset.expect(0.U)
+      dut.io.debug.renameIn(0).ftqOffset.expect(1.U)
       dut.io.debug.renameIn(0).fuOpType.expect(ALUOpType.add)
 
       dut.clock.step()
@@ -238,7 +241,7 @@ class CtrlBlockSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers
       resetBackend(dut)
       drive(dut, 0, iType(1, 6, 1, 5, 0x13)) // slli x5, x6, 1
       drive(dut, 1, rType(0, 7, 5, 0, 5, 0x33), pc = 0x1004) // add x5, x5, x7
-      dut.io.in(1).bits.isLastInFtqEntry.poke(true.B)
+      dut.io.in(1).bits.isLastInFetchBlock.poke(true.B)
       dut.clock.step()
       dut.io.in.foreach(_.valid.poke(false.B))
 
@@ -251,7 +254,7 @@ class CtrlBlockSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers
       dut.io.debug.fusionInfo(0).rs2FromRs2.expect(true.B)
       dut.io.debug.renameIn(0).lastIsRvc.expect(false.B)
       dut.io.debug.renameIn(0).isLastInFtqEntry.expect(true.B)
-      dut.io.debug.renameIn(0).commitFtqOffset.expect(2.U)
+      dut.io.debug.renameIn(0).commitFtqOffset.expect(3.U)
     }
   }
 
@@ -323,12 +326,12 @@ class CtrlBlockSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers
     test(new CtrlBlock(params)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
       resetBackend(dut)
       drive(dut, 0, iType(1, 0, 0, 1, 0x13))
-      dut.io.in(0).bits.exceptionBits.poke((BigInt(1) << FetchExceptionBits.misaligned).U)
+      dut.io.in(0).bits.except.poke(ansercore.frontend.FrontendExcept.pageFault)
       dut.clock.step()
       dut.io.in(0).valid.poke(false.B)
 
       val bits     = dut.io.debug.renameIn(0).exceptionBits.peek().litValue
-      val expected = BigInt(1) << DecodeExceptionBits.fetchMisaligned
+      val expected = BigInt(1) << DecodeExceptionBits.fetchPageFault
       (bits & expected) shouldBe expected
     }
   }

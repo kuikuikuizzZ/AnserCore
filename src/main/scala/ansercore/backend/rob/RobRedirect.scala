@@ -4,6 +4,7 @@ import chisel3._
 import chisel3.util._
 import ansercore.backend.Bundles.BundleParams
 import ansercore.backend.rename.RenameRedirect
+import ansercore.BackendFetchAction
 
 /** One registered control broadcast, shared by all backend consumers and the frontend. */
 class RobRedirect(val params: BundleParams, val config: RobParams, val branchPorts: Int) extends Module {
@@ -15,10 +16,13 @@ class RobRedirect(val params: BundleParams, val config: RobParams, val branchPor
     val branches               = Input(Vec(branchPorts, Valid(new BranchRedirect(params))))
     val head                   = Input(new RobPtr(config))
     val tail                   = Input(new RobPtr(config))
-    val out                    = Output(Valid(new RobFlushInfo(params)))
+    val out                    = Output(Valid(new ansercore.BackendRedirect))
+    val isInterrupt            = Output(Bool())
     val control                = Output(Valid(new RenameRedirect(params)))
   })
   val broadcast          = RegInit(0.U.asTypeOf(io.out))
+  val control            = RegInit(0.U.asTypeOf(io.control))
+  val isInterrupt        = RegInit(false.B)
   val candidates         = io.branches.map { branch =>
     val candidate = WireInit(0.U.asTypeOf(io.rob))
     candidate.bits.robIdx            := branch.bits.robIdx
@@ -29,11 +33,12 @@ class RobRedirect(val params: BundleParams, val config: RobParams, val branchPor
     candidate.bits.isBranch          := true.B
     candidate.bits.taken             := branch.bits.taken
     candidate.bits.targetAccessFault := branch.bits.targetAccessFault
+    candidate.bits.fetchAction       := Mux(branch.bits.taken, BackendFetchAction.useTarget, BackendFetchAction.nextInst)
     val distance   = (branch.bits.robIdx - io.head.toUInt)(config.ptrWidth - 1, 0)
     val occupancy  = (io.tail.toUInt - io.head.toUInt)(config.ptrWidth - 1, 0)
     val superseded = broadcast.valid && RobPtr
       .fromUInt(branch.bits.robIdx, config)
-      .needFlush(RobPtr.fromUInt(broadcast.bits.robIdx, config), true.B)
+      .needFlush(RobPtr.fromUInt(control.bits.robIdx, config), true.B)
     candidate.valid := !io.preciseBoundaryPending && branch.valid && distance < occupancy && !superseded
     when(io.preciseBoundaryPending && io.rob.valid && branch.valid && distance < occupancy && !superseded) {
       assert(
@@ -66,10 +71,26 @@ class RobRedirect(val params: BundleParams, val config: RobParams, val branchPor
       )
     }
   }
-  broadcast := selected
-  io.robAccepted              := selected.valid && source === 0.U
-  io.out                      := broadcast
-  io.control.valid            := broadcast.valid
-  io.control.bits.robIdx      := broadcast.bits.robIdx
-  io.control.bits.flushItself := broadcast.bits.flushItself
+  when(selected.valid) {
+    assert(selected.bits.ftqValid, "frontend redirect requires a live FTQ position")
+    assert(selected.bits.fetchAction =/= BackendFetchAction.waitForResume, "frontend waitForResume is not implemented")
+    assert(
+      !selected.bits.target(63, ansercore.frontend.FrontendParameters.pcWidth + 1).orR && !selected.bits.target(0),
+      "frontend cannot represent this complete Bare redirect target",
+    )
+  }
+  broadcast.valid := selected.valid
+  broadcast.bits.redirectPosition.ptr    := selected.bits.ftqPtr
+  broadcast.bits.redirectPosition.offset := selected.bits.ftqOffset
+  broadcast.bits.target                  := selected.bits.target(ansercore.frontend.FrontendParameters.pcWidth, 1)
+  broadcast.bits.fetchAction             := selected.bits.fetchAction
+  broadcast.bits.mispredict              := selected.bits.isBranch
+  control.valid                          := selected.valid
+  control.bits.robIdx                    := selected.bits.robIdx
+  control.bits.flushItself               := selected.bits.flushItself
+  isInterrupt                            := selected.valid && selected.bits.isInterrupt
+  io.robAccepted                         := selected.valid && source === 0.U
+  io.out                                 := broadcast
+  io.control                             := control
+  io.isInterrupt                         := isInterrupt
 }

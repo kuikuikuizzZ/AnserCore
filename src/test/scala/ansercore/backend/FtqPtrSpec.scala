@@ -1,5 +1,7 @@
 package ansercore.backend
 
+import ansercore.frontend.ftq.FTQPtr
+
 import chisel3._
 import chiseltest._
 import org.scalatest.flatspec.AnyFlatSpec
@@ -19,8 +21,8 @@ class FtqPtrHarness extends Module {
     val same       = Output(Bool())
   })
 
-  val left  = Wire(new FtqPtr(params))
-  val right = Wire(new FtqPtr(params))
+  val left  = Wire(new FTQPtr)
+  val right = Wire(new FTQPtr)
   left.flag   := io.leftFlag
   left.value  := io.leftValue
   right.flag  := io.rightFlag
@@ -31,12 +33,12 @@ class FtqPtrHarness extends Module {
 }
 
 class FtqPtrSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers {
-  behavior of "FtqPtr"
+  behavior of "FTQPtr"
 
   it should "compare age across the circular-queue wrap point" in {
     test(new FtqPtrHarness) { dut =>
       dut.io.leftFlag.poke(false.B)
-      dut.io.leftValue.poke(63.U)
+      dut.io.leftValue.poke(31.U)
       dut.io.rightFlag.poke(false.B)
       dut.io.rightValue.poke(0.U)
       dut.io.after.expect(true.B)

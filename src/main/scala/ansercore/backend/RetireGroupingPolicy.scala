@@ -19,5 +19,6 @@ object RetireGroupingPolicy {
   def safe(inst: DynInst): Bool                                                                     =
     safe(inst.fuType, inst.hasException, inst.waitForward, inst.blockBackward, inst.commitSelfFlush)
   def adjacent(a: DecodedInst, b: DecodedInst): Bool                                                =
-    a.ftqPtr === b.ftqPtr && !a.isLastInFtqEntry && (a.commitFtqOffset +& Mux(a.lastIsRvc, 1.U, 2.U)) === b.ftqOffset
+    a.ftqPtr === b.ftqPtr && !a.isLastInFtqEntry &&
+      (a.commitFtqOffset +& Mux(b.instr(1, 0) =/= 3.U, 1.U, 2.U)) === b.ftqOffset
 }

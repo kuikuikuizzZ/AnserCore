@@ -1,5 +1,7 @@
 package ansercore.backend.rob
 
+import ansercore.frontend.ftq.FTQPtr
+
 import chisel3._
 import chisel3.util._
 
@@ -14,7 +16,7 @@ class RobEntry(val params: BundleParams = BundleParams()) extends Bundle {
   val valid         = Bool()
   // Only the wrap generation is stored; the seven slot bits belong to the bank/row address.
   val allocFlag     = Bool()
-  val ftqPtr        = new FtqPtr(params)
+  val ftqPtr        = new FTQPtr
   val ftqOffset     = UInt(params.ftqOffsetWidth.W)
   val commitType    = CommitType()
   val group         = new RobGroupInfo(params.uop)
@@ -43,7 +45,7 @@ class RobEntry(val params: BundleParams = BundleParams()) extends Bundle {
 class RobCommitEntry(val params: BundleParams) extends Bundle {
   val valid                             = Bool()
   val allocFlag                         = Bool()
-  val ftqPtr                            = new FtqPtr(params)
+  val ftqPtr                            = new FTQPtr
   val ftqOffset                         = UInt(params.ftqOffsetWidth.W)
   val commitType                        = CommitType()
   val retireCount                       = UInt(params.uop.retireCountWidth.W)
@@ -83,7 +85,7 @@ class RobEntryView(params: BundleParams = BundleParams()) extends RobEntry(param
 }
 
 class RobCommitInfo(val params: BundleParams = BundleParams()) extends Bundle {
-  val ftqPtr                                  = new FtqPtr(params)
+  val ftqPtr                                  = new FTQPtr
   val ftqOffset                               = UInt(params.ftqOffsetWidth.W)
   val realDestSize                            = UInt(params.uop.archDestCountWidth.W)
   val retireCount                             = UInt(params.uop.retireCountWidth.W)
@@ -196,7 +198,7 @@ class RobExceptionInfo(val params: BundleParams = BundleParams()) extends Bundle
 
 class BranchRedirect(val params: BundleParams) extends Bundle {
   val robIdx            = UInt(params.robIndexWidth.W)
-  val ftqPtr            = new FtqPtr(params)
+  val ftqPtr            = new FTQPtr
   val ftqOffset         = UInt(params.ftqOffsetWidth.W)
   val target            = UInt(params.pcWidth.W)
   val taken             = Bool()
@@ -206,7 +208,7 @@ class BranchRedirect(val params: BundleParams) extends Bundle {
 /** Precise flush candidate; branch candidates use the same control payload. */
 class RobFlushInfo(val params: BundleParams = BundleParams()) extends Bundle {
   val robIdx            = UInt(params.robIndexWidth.W)
-  val ftqPtr            = new FtqPtr(params)
+  val ftqPtr            = new FTQPtr
   val ftqOffset         = UInt(params.ftqOffsetWidth.W)
   val ftqValid          = Bool()
   val target            = UInt(params.pcWidth.W)
@@ -216,6 +218,7 @@ class RobFlushInfo(val params: BundleParams = BundleParams()) extends Bundle {
   val taken             = Bool()
   val targetAccessFault = Bool()
   val isBranch          = Bool()
+  val fetchAction       = ansercore.BackendFetchAction()
 }
 
 class RobDebugIO(val params: BundleParams, val config: RobParams) extends Bundle {
@@ -230,8 +233,8 @@ class RobDebugIO(val params: BundleParams, val config: RobParams) extends Bundle
 class RobIO(val params: BundleParams, val config: RobParams) extends Bundle {
   val pcQuery                = Output(Valid(new ansercore.backend.datapath.RetirePcQuery(params)))
   val pcResponse             = Input(Valid(UInt(params.pcWidth.W)))
+  val pcResponseIsSequential = Input(Bool())
   val nonSpecBusy            = Input(Bool())
-  val bootPc                 = Input(Valid(UInt(params.pcWidth.W)))
   val flushAccepted          = Input(Bool())
   val preciseBoundaryPending = Output(Bool())
   val nonSpecHead            = Output(Valid(UInt(params.robIndexWidth.W)))

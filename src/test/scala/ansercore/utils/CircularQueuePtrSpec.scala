@@ -1,5 +1,7 @@
 package ansercore.utils
 
+import ansercore.frontend.ftq.FTQPtr
+
 import chisel3._
 import chisel3.util._
 import chiseltest._
@@ -7,7 +9,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import ansercore.backend.rename.FreeListPtr
 import ansercore.backend.rob.{RobParams, RobPtr}
-import ansercore.backend.Bundles.{BundleParams, FtqPtr}
+import ansercore.backend.Bundles.BundleParams
 
 private class CircularPtrProbe(size: Int) extends Module with HasCircularQueuePtrHelper {
   private val width      = log2Ceil(size) + 1
@@ -69,17 +71,17 @@ private class DomainEncodingProbe extends Module {
   val config          = RobParams()
   val io              = IO(new Bundle {
     val rob        = Input(UInt(config.ptrWidth.W))
-    val ftq        = Input(UInt(7.W))
+    val ftq        = Input(UInt(6.W))
     val robEncoded = Output(UInt(config.ptrWidth.W))
     val robPacked  = Output(UInt(config.ptrWidth.W))
     val robBank    = Output(UInt(config.bankAddrWidth.W))
-    val ftqEncoded = Output(UInt(7.W))
-    val ftqPacked  = Output(UInt(7.W))
+    val ftqEncoded = Output(UInt(6.W))
+    val ftqPacked  = Output(UInt(6.W))
   })
   val rob             = RobPtr.fromUInt(io.rob, config)
   val nextRob: RobPtr = rob.next
-  val ftq             = CircularQueuePtr.fromUInt(io.ftq, new FtqPtr(BundleParams()))
-  val nextFtq: FtqPtr = ftq.next
+  val ftq             = CircularQueuePtr.fromUInt(io.ftq, new FTQPtr)
+  val nextFtq: FTQPtr = ftq.next
   io.robEncoded := rob.toUInt
   io.robPacked  := rob.asUInt
   io.robBank    := nextRob.bank
@@ -148,7 +150,7 @@ class CircularQueuePtrSpec extends AnyFlatSpec with ChiselScalatestTester with M
     test(new DomainEncodingProbe) { d =>
       for {
         rob <- Seq(0, 7, 127, 128, 255)
-        ftq <- Seq(0, 63, 64, 127)
+        ftq <- Seq(0, 31, 32, 63)
       } {
         d.io.rob.poke(rob.U); d.io.ftq.poke(ftq.U)
         d.io.robEncoded.expect(rob.U); d.io.robPacked.expect(rob.U)

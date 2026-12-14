@@ -12,17 +12,15 @@ class CsrBackendSpec extends AnyFlatSpec with ChiselScalatestTester with Matcher
   behavior of "Backend CSR/interrupt execution"
   it should "trap immediately after MRET and return once without retiring the younger instruction" in {
     test(new Backend()).withAnnotations(Seq(VerilatorBackendAnnotation)) { d =>
-      val ftq                                                          = new FtqTestDriver(d.io.ftqPublish, d.io.ftqRestartPtr, d.io.frontendRedirect, d.clock, d.io.in)
-      d.io.in.foreach { x => x.valid.poke(false.B); zero(x.bits) }
-      zero(d.io.platform); zero(d.io.bootPc)
-      zero(d.io.mem.feedback); zero(d.io.mem.loadWakeup); zero(d.io.mem.loadCancel)
+      val ftq                                                          = new FtqTestDriver(d.io.frontend.predQuery, d.io.frontend.redirect, d.clock)
+      d.io.frontend.fromIFU.foreach { x => x.valid.poke(false.B); zero(x.bits) }
+      zero(d.io.platform); zero(d.io.mem.feedback); zero(d.io.mem.loadWakeup); zero(d.io.mem.loadCancel)
       zero(d.io.mem.loadResult); zero(d.io.mem.completion); zero(d.io.mem.release)
       d.io.mem.commit.mmioBusy.poke(false.B); d.io.mem.request.foreach(_.ready.poke(false.B))
       d.io.mem.nonSpecRequest.valid.poke(false.B); zero(d.io.mem.nonSpecRequest.bits); zero(d.io.mem.nonSpecDone)
       d.io.mem.maintenanceResponse.valid.poke(false.B); zero(d.io.mem.maintenanceResponse.bits)
       d.io.mem.maintenanceRequest.ready.poke(false.B)
       d.reset.poke(true.B); ftq.step(2); d.reset.poke(false.B); ftq.step(4)
-      d.io.bootPc.valid.poke(true.B); d.io.bootPc.bits.poke(0x1000.U); ftq.step(); d.io.bootPc.valid.poke(false.B)
       def addi(rd: Int, value: Int): BigInt                            = (BigInt(value & 0xfff) << 20) | (rd << 7) | 0x13
       def csr(addr: Int, rs: Int, rd: Int = 0, funct: Int = 1): BigInt =
         (BigInt(addr) << 20) | (rs << 15) | (funct << 12) | (rd << 7) | 0x73
@@ -34,20 +32,20 @@ class CsrBackendSpec extends AnyFlatSpec with ChiselScalatestTester with Matcher
         interrupt:      Boolean     = false,
         younger:        Boolean     = false,
       ): Unit                                                          = {
-        d.io.in.foreach(_.valid.poke(false.B))
-        zero(d.io.in(0).bits)
-        d.io.in(0).bits.instr.poke(instruction.U);
-        ftq.anchor(d.io.in(0).bits, pc)
-        d.io.in(0).valid.poke(true.B)
+        d.io.frontend.fromIFU.foreach(_.valid.poke(false.B))
+        zero(d.io.frontend.fromIFU(0).bits)
+        d.io.frontend.fromIFU(0).bits.inst.poke(instruction.U);
+        ftq.anchor(d.io.frontend.fromIFU(0).bits, pc)
+        d.io.frontend.fromIFU(0).valid.poke(true.B)
         if (younger) {
-          zero(d.io.in(1).bits); d.io.in(1).valid.poke(true.B)
-          d.io.in(1).bits.instr.poke(addi(5, 99).U);
-          ftq.anchor(d.io.in(1).bits, pc + 4)
+          zero(d.io.frontend.fromIFU(1).bits); d.io.frontend.fromIFU(1).valid.poke(true.B)
+          d.io.frontend.fromIFU(1).bits.inst.poke(addi(5, 99).U);
+          ftq.anchor(d.io.frontend.fromIFU(1).bits, pc + 4)
         }
         var n         = 0
-        while (!d.io.in(0).ready.peek().litToBoolean && n < 100) { ftq.step(); n += 1 }
+        while (!d.io.frontend.fromIFU(0).ready.peek().litToBoolean && n < 100) { ftq.step(); n += 1 }
         n should be < 100
-        ftq.step(); d.io.in.foreach(_.valid.poke(false.B))
+        ftq.step(); d.io.frontend.fromIFU.foreach(_.valid.poke(false.B))
         var retired   = 0
         var redirects = 0
         var cycles    = 0
@@ -59,11 +57,11 @@ class CsrBackendSpec extends AnyFlatSpec with ChiselScalatestTester with Matcher
             (valid, info) <- d.io.debug.robCommits.commitValid.zip(d.io.debug.robCommits.info)
             if valid.peek().litToBoolean
           ) retired += info.retireCount.peek().litValue.toInt
-          if (d.io.frontendRedirect.valid.peek().litToBoolean) {
+          if (d.io.frontend.redirect.valid.peek().litToBoolean) {
             redirects += 1
             expectedTarget should not be empty
-            d.io.frontendRedirect.bits.target.expect(expectedTarget.get.U)
-            d.io.frontendRedirect.bits.isInterrupt.expect(interrupt.B)
+            d.io.frontend.redirect.bits.target.expect(((expectedTarget.get) >> 1).U)
+            d.io.debug.redirectIsInterrupt.expect(interrupt.B)
           }
           ftq.step(); cycles += 1
         }

@@ -5,21 +5,13 @@
  */
 package ansercore.backend.decode
 
+import ansercore.frontend.ifu.ibuffer.InstPacket
+
 import chisel3._
 import chisel3.util._
 
 import ansercore.backend.Bundles._
-import ansercore.backend.Bundles.{
-  BundleParams,
-  CommitType,
-  DecodedInst,
-  FetchExceptionBits,
-  FuOpType,
-  FuType,
-  ImmType,
-  SrcType,
-  StaticInst,
-}
+import ansercore.backend.Bundles.{BundleParams, CommitType, DecodedInst, FuOpType, FuType, ImmType, SrcType}
 import ansercore.backend.exu.csr.CsrDecodeState
 
 /* Bit-pattern helpers replacing Rocket's implicit conversions. Patterns contain no wildcards (all-one mask), so
@@ -37,22 +29,12 @@ object Bits {
   def boolPat(value: Boolean): BitPat = if (value) BitPat("b1") else BitPat("b0")
 }
 
-/* Unified exception bitmap positions for DecodedInst/DynInst. Frontend fetch exceptions arrive in
- * StaticInst.exceptionBits and are mapped through fetchBits so downstream consumers identify causes by bit
- * position.
- */
+/** Internal exception bitmap positions used after decoding the shared frontend packet. */
 object DecodeExceptionBits {
   val illegalInstruction = ExceptionBits.illegalInstruction
   val fetchMisaligned    = ExceptionBits.fetchMisaligned
   val fetchAccessFault   = ExceptionBits.fetchAccessFault
   val fetchPageFault     = ExceptionBits.fetchPageFault
-
-  /** Map frontend fetch-exception bits into the unified exception bitmap. */
-  val fetchBits = Seq(
-    FetchExceptionBits.misaligned  -> fetchMisaligned,
-    FetchExceptionBits.accessFault -> fetchAccessFault,
-    FetchExceptionBits.pageFault   -> fetchPageFault,
-  )
 }
 
 /* Zfa double-precision operations and Zicbop prefetch use Bundles FALUOpType/LSUOpType. */
@@ -1223,7 +1205,7 @@ class RvcExpander extends Module {
 /* Decode unit IO. */
 class DecodeUnitEnqIO(val params: BundleParams = BundleParams()) extends Bundle {
   // Frontend instructions may still be compressed; the low 16 bits then contain the instruction.
-  val ctrlFlow = Input(new StaticInst(params))
+  val ctrlFlow = Input(new InstPacket)
   // CSR supplies stable state predicates; address/privilege checks stay in CSR execution.
   val fromCsr  = Input(new CsrDecodeState)
 }
@@ -1249,12 +1231,12 @@ class DecodeUnit(val params: BundleParams = BundleParams()) extends Module {
   val io = IO(new DecodeUnitIO(params))
 
   val ctrlFlow     = io.enq.ctrlFlow
-  val isCompressed = ctrlFlow.instr(1, 0) =/= "b11".U
+  val isCompressed = ctrlFlow.inst(1, 0) =/= "b11".U
 
   // Expand compressed instructions; use the raw 32-bit word otherwise.
   val rvc = Module(new RvcExpander)
-  rvc.io.in := ctrlFlow.instr(15, 0)
-  val instruction = Mux(isCompressed, rvc.io.out, ctrlFlow.instr)
+  rvc.io.in := ctrlFlow.inst(15, 0)
+  val instruction = Mux(isCompressed, rvc.io.out, ctrlFlow.inst)
 
   val decodeTable: Array[(BitPat, DecodeBase)] = DecodeTables.flat
 
@@ -1301,14 +1283,14 @@ class DecodeUnit(val params: BundleParams = BundleParams()) extends Module {
   decoded := 0.U.asTypeOf(new DecodedInst(params))
 
   // Preserve identity metadata even for illegal instructions.
-  decoded.instr                := ctrlFlow.instr
-  decoded.fetchFaultSecondHalf := ctrlFlow.fetchFaultSecondHalf
+  decoded.instr                := Mux(isCompressed, Cat(0.U(16.W), ctrlFlow.inst(15, 0)), ctrlFlow.inst)
+  decoded.fetchFaultSecondHalf := ctrlFlow.except =/= ansercore.frontend.FrontendExcept.none && !isCompressed && ctrlFlow.endOffset === 0.U
   decoded.lastIsRvc            := isCompressed
   decoded.retireCount          := 1.U
-  decoded.commitFtqOffset      := ctrlFlow.ftqOffset
+  decoded.commitFtqOffset      := ctrlFlow.endOffset
   decoded.ftqPtr               := ctrlFlow.ftqPtr
-  decoded.ftqOffset            := ctrlFlow.ftqOffset
-  decoded.isLastInFtqEntry     := ctrlFlow.isLastInFtqEntry
+  decoded.ftqOffset            := ctrlFlow.endOffset
+  decoded.isLastInFtqEntry     := ctrlFlow.isLastInFetchBlock
 
   decoded.fuType          := fuType
   decoded.fuOpType        := fuOpType
@@ -1372,18 +1354,17 @@ class DecodeUnit(val params: BundleParams = BundleParams()) extends Module {
   // Illegal conditions: no table match, failed compressed expansion or disallowed CSR/privilege state.
   val illegal        = rowIllegal || (isCompressed && rvc.io.illegal) || csrStateIllegal
   val illegalMask    = (BigInt(1) << DecodeExceptionBits.illegalInstruction).U(params.exceptionBits.W)
-  val fetchException = VecInit((0 until params.exceptionBits).map { unifiedBit =>
-    DecodeExceptionBits.fetchBits
-      .find(_._2 == unifiedBit)
-      .map { case (frontendBit, _) => ctrlFlow.exceptionBits(frontendBit) }
-      .getOrElse(false.B)
-  })
-  decoded.exceptionBits := fetchException.asUInt | Mux(
-    illegal,
-    illegalMask,
-    0.U(params.exceptionBits.W),
+  val fetchException = Mux(
+    ctrlFlow.except === ansercore.frontend.FrontendExcept.pageFault,
+    (BigInt(1) << DecodeExceptionBits.fetchPageFault).U(params.exceptionBits.W),
+    Mux(
+      ctrlFlow.except === ansercore.frontend.FrontendExcept.accessFault,
+      (BigInt(1) << DecodeExceptionBits.fetchAccessFault).U(params.exceptionBits.W),
+      0.U(params.exceptionBits.W),
+    ),
   )
-  decoded.isMove := (BitPat("b000000000000?????000?????0010011") === instruction) &&
+  decoded.exceptionBits := fetchException | Mux(illegal, illegalMask, 0.U(params.exceptionBits.W))
+  decoded.isMove        := (BitPat("b000000000000?????000?????0010011") === instruction) &&
     (instruction(11, 7) =/= 0.U) && !decoded.hasException
 
   io.deq.decodedInst := decoded

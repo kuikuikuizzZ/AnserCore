@@ -1,5 +1,7 @@
 package ansercore.backend
 
+import ansercore.frontend.ftq.FTQPtr
+
 import chisel3._
 import chisel3.util._
 import chiseltest._
@@ -15,7 +17,7 @@ private class CsrRefetchObservedBackend extends Backend() {
       Vec(
         ctrlBlock.io.toIssueQueues.size,
         Valid(new Bundle {
-          val ftqPtr = new ansercore.backend.Bundles.FtqPtr(params)
+          val ftqPtr = new FTQPtr
           val offset = UInt(params.ftqOffsetWidth.W)
           val pdest  = UInt(params.physicalRegWidth.W)
         }),
@@ -47,21 +49,22 @@ class CsrRefetchSpec extends AnyFlatSpec with ChiselScalatestTester with Matcher
   for (count <- Seq(1, 3)) {
     it should s"continue after $count configuration writes without discarding the younger instruction" in {
       test(new CsrRefetchObservedBackend).withAnnotations(Seq(VerilatorBackendAnnotation)) { d =>
-        val ftq = new FtqTestDriver(d.io.ftqPublish, d.io.ftqRestartPtr, d.io.frontendRedirect, d.clock, d.io.in)
-        d.io.in.foreach { x => x.valid.poke(false.B); zero(x.bits) }
-        zero(d.io.platform); zero(d.io.bootPc)
-        zero(d.io.mem.feedback); zero(d.io.mem.loadWakeup); zero(d.io.mem.loadCancel)
+        val ftq = new FtqTestDriver(d.io.frontend.predQuery, d.io.frontend.redirect, d.clock)
+        d.io.frontend.fromIFU.foreach { x => x.valid.poke(false.B); zero(x.bits) }
+        zero(d.io.platform); zero(d.io.mem.feedback); zero(d.io.mem.loadWakeup); zero(d.io.mem.loadCancel)
         zero(d.io.mem.loadResult); zero(d.io.mem.completion); zero(d.io.mem.release)
         d.io.mem.commit.mmioBusy.poke(false.B); d.io.mem.request.foreach(_.ready.poke(false.B))
         d.io.mem.nonSpecRequest.valid.poke(false.B); zero(d.io.mem.nonSpecRequest.bits); zero(d.io.mem.nonSpecDone)
         d.io.mem.maintenanceResponse.valid.poke(false.B); zero(d.io.mem.maintenanceResponse.bits)
         d.io.mem.maintenanceRequest.ready.poke(false.B)
         d.reset.poke(true.B); ftq.step(2); d.reset.poke(false.B)
-        d.io.bootPc.valid.poke(true.B); d.io.bootPc.bits.poke(0x1000.U); ftq.step(4)
-        d.io.bootPc.valid.poke(false.B)
+        ftq.step(4)
 
         def run(program: Vector[Instruction], csrPcs: Set[Int], expectedLastValue: Int): Measurement = {
-          program.foreach(i => ftq.anchor(d.io.in(0).bits, i.pc))
+          program.foreach { i =>
+            d.io.frontend.fromIFU(0).bits.inst.poke(i.bits.U)
+            ftq.anchor(d.io.frontend.fromIFU(0).bits, i.pc)
+          }
           var next            = 0
           var retired         = 0
           var cycle           = 0
@@ -73,24 +76,24 @@ class CsrRefetchSpec extends AnyFlatSpec with ChiselScalatestTester with Matcher
           var finalDest       = Option.empty[BigInt]
           var finalWrites     = Vector.empty[BigInt]
           while ((retired < program.size || d.io.debug.rob.recovering.peek().litToBoolean) && cycle < 500) {
-            d.io.in.foreach { x => x.valid.poke(false.B); zero(x.bits) }
-            val redirect = d.io.frontendRedirect.valid.peek().litToBoolean
+            d.io.frontend.fromIFU.foreach { x => x.valid.poke(false.B); zero(x.bits) }
+            val redirect = d.io.frontend.redirect.valid.peek().litToBoolean
             if (redirect) {
-              d.io.frontendRedirect.bits.isInterrupt.expect(false.B)
-              d.io.frontendRedirect.bits.replayInst.expect(false.B)
-              val target = d.io.frontendRedirect.bits.target.peek().litValue.toInt
+              d.io.debug.redirectIsInterrupt.expect(false.B)
+              d.io.frontend.redirect.bits.fetchAction.peek().litValue should not be BigInt(0)
+              val target = (d.io.frontend.redirect.bits.target.peek().litValue << 1).toInt
               next = program.indexWhere(_.pc == target)
               withClue(s"unexpected redirect to $target: ")(next should be >= 0)
               redirects += 1
             } else {
-              val packet   = program.drop(next).take(d.io.in.size)
+              val packet   = program.drop(next).take(d.io.frontend.fromIFU.size)
               for ((instruction, lane) <- packet.zipWithIndex) {
-                d.io.in(lane).valid.poke(true.B)
+                d.io.frontend.fromIFU(lane).valid.poke(true.B)
 
-                ftq.anchor(d.io.in(lane).bits, instruction.pc)
-                d.io.in(lane).bits.instr.poke(instruction.bits.U)
+                d.io.frontend.fromIFU(lane).bits.inst.poke(instruction.bits.U)
+                ftq.anchor(d.io.frontend.fromIFU(lane).bits, instruction.pc)
               }
-              val accepted = packet.indices.count(i => d.io.in(i).ready.peek().litToBoolean)
+              val accepted = packet.indices.count(i => d.io.frontend.fromIFU(i).ready.peek().litToBoolean)
               accepted should (be(0).or(be(packet.size)))
               next += accepted
             }
@@ -120,9 +123,9 @@ class CsrRefetchSpec extends AnyFlatSpec with ChiselScalatestTester with Matcher
           }
           cycle should be < 500
           retired shouldBe program.size
-          d.io.in.foreach(_.valid.poke(false.B))
+          d.io.frontend.fromIFU.foreach(_.valid.poke(false.B))
           for (_ <- 0 until 12) {
-            d.io.frontendRedirect.valid.expect(false.B)
+            d.io.frontend.redirect.valid.expect(false.B)
             d.io.debug.robCommits.commitValid.foreach(_.expect(false.B))
             ftq.step()
           }

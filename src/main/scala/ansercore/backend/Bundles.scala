@@ -1,5 +1,7 @@
 package ansercore.backend
 
+import ansercore.frontend.ftq.FTQPtr
+
 import chisel3._
 import chisel3.util._
 
@@ -10,16 +12,6 @@ import chisel3.util._
   */
 object Bundles {
   private def widthFor(size: Int): Int = math.max(1, log2Ceil(size))
-
-  /** Fetch exception bitmap from the frontend. Only frontend-observable fetch faults belong here; DecodeExceptionBits
-    * maps them into the unified exception bitmap.
-    */
-  object FetchExceptionBits {
-    val misaligned  = 0
-    val accessFault = 1
-    val pageFault   = 2
-    val width       = 3
-  }
 
   /** Hardware widths and capacities used by bundles. Keeping them in one record prevents producers and consumers from
     * silently choosing different widths for the same field.
@@ -38,11 +30,11 @@ object Bundles {
     /** FP source slots per lane; only FP FMA needs 3 (numSrc defaults to 3). */
     numFpSrc:                Int       = 3,
     /** Instructions grouped in one frontend block. */
-    fetchWidth:              Int       = 4,
-    /** Fetch slots per FTQ entry; default matches 4 lanes with two halfword slots per lane. */
-    predictWidth:            Int       = 8,
+    fetchWidth:              Int       = ansercore.frontend.FrontendParameters.decodeWidth,
+    /** Halfword slots per frontend fetch block. */
+    predictWidth:            Int       = ansercore.frontend.FrontendParameters.fetchBlockNumSlots,
     /** Number of entries in the fetch target queue. */
-    ftqEntries:              Int       = 64,
+    ftqEntries:              Int       = ansercore.frontend.FrontendParameters.ftqEntries,
     /** Logical register index width. */
     logicalRegWidth:         Int       = 5,
     /** Physical register index width after rename. */
@@ -54,7 +46,7 @@ object Bundles {
     /** Number of independently represented exception bits. */
     exceptionBits:           Int       = 16,
     /** Rename width used to encode instruction size metadata. */
-    renameWidth:             Int       = 4,
+    renameWidth:             Int       = ansercore.frontend.FrontendParameters.decodeWidth,
     commitWidth:             Int       = 4,
     /** Number of load-pipeline dependency slots per source. */
     loadPipelineWidth:       Int       = 2,
@@ -84,7 +76,11 @@ object Bundles {
     require(numFpSrc > 0 && numFpSrc <= numSrc, "numFpSrc must be in (0, numSrc]")
     require(fetchWidth > 0, "fetchWidth must be positive")
     require(predictWidth >= fetchWidth, "predictWidth must cover at least one slot per fetch lane")
-    require(ftqEntries > 1, "ftqEntries must be greater than one")
+    require(ftqEntries == ansercore.frontend.FrontendParameters.ftqEntries, "FTQ depth must match the shared interface")
+    require(
+      predictWidth == ansercore.frontend.FrontendParameters.fetchBlockNumSlots,
+      "fetch slots must match the shared interface",
+    )
     require(logicalRegWidth > 0 && physicalRegWidth > 0, "register widths must be positive")
     require(robIndexWidth > 0 && queueIndexWidth > 0, "queue widths must be positive")
     require(exceptionBits > 0, "exception width must be positive")
@@ -108,27 +104,6 @@ object Bundles {
 
     /** Global RegCache index width. */
     def regCacheIndexWidth: Int = widthFor(regCacheEntries)
-  }
-
-  /** Circular fetch target queue pointer. As in XiangShan, flag distinguishes the two queue halves so age comparisons
-    * remain valid across wraparound; a raw UInt comparison is insufficient.
-    */
-  class FtqPtr(val params: BundleParams = BundleParams())
-      extends ansercore.utils.CircularQueuePtr[FtqPtr](params.ftqEntries) {
-    override protected def newPtr: FtqPtr = new FtqPtr(params)
-  }
-
-  object FtqPtr {
-    def apply(
-      flag:   Bool,
-      value:  UInt,
-      params: BundleParams = BundleParams(),
-    ): FtqPtr = {
-      val ptr = Wire(new FtqPtr(params))
-      ptr.flag  := flag
-      ptr.value := value
-      ptr
-    }
   }
 
   /** Static execution-unit properties. numRegSrc and wbPathNum determine nested field dimensions and must match on both
@@ -836,31 +811,6 @@ object Bundles {
     }
   }
 
-  /** Frontend-to-decode contract. RVB23 specifies architectural instruction semantics; prediction metadata and frontend
-    * identity tags are microarchitectural state required for out-of-order execution.
-    */
-  class StaticInst(val params: BundleParams = BundleParams()) extends Bundle {
-
-    /** Raw frontend instruction; compressed instructions occupy the low 16 bits and are expanded by Decode. */
-    val instr = UInt(params.instructionWidth.W)
-
-    /** Fetch fault on the second halfword; its address is recovered from the FTQ at retirement. */
-    val fetchFaultSecondHalf = Bool()
-
-    /** Frontend fetch exception bitmap; Decode maps it into the unified bitmap and adds illegal-instruction faults. */
-    val exceptionBits = UInt(FetchExceptionBits.width.W)
-
-    /** FTQ entry pointer; with `ftqOffset` it identifies the instruction across the frontend pipeline. */
-    val ftqPtr = new FtqPtr(params)
-
-    /** Slot within the FTQ entry; two halfword slots per lane when RVC is enabled. */
-    val ftqOffset = UInt(params.ftqOffsetWidth.W)
-
-    /** Last valid instruction in this FTQ entry; prevents fusion and ROB compression across blocks. */
-    val isLastInFtqEntry = Bool()
-
-  }
-
   /** Decode output before rename. Contains scalar RVB23 and out-of-order backend metadata, excluding vector,
     * virtualization, SSIT/WaitTable and debug single-step state.
     */
@@ -879,9 +829,9 @@ object Bundles {
     val exceptionBits = UInt(params.exceptionBits.W)
 
     /** FTQ entry pointer; with `ftqOffset` it identifies the instruction across the frontend pipeline. */
-    val ftqPtr = new FtqPtr(params)
+    val ftqPtr = new FTQPtr
 
-    /** Slot within the FTQ entry; two halfword slots per lane when RVC is enabled. */
+    /** Last halfword of the instruction within its FTQ entry. */
     val ftqOffset = UInt(params.ftqOffsetWidth.W)
 
     /** Last instruction in this FTQ entry; fusion and ROB compression cannot cross this boundary. */
@@ -946,15 +896,15 @@ object Bundles {
   /** Minimal identity kept for an instruction that raised a frontend trap. */
   class TrapInstInfo(val params: BundleParams = BundleParams()) extends Bundle {
     val instr     = UInt(params.instructionWidth.W)
-    val ftqPtr    = new FtqPtr(params)
+    val ftqPtr    = new FTQPtr
     val ftqOffset = UInt(params.ftqOffsetWidth.W)
 
     /** Compare two instructions in FTQ order using wrap-aware pointer age. */
-    def needFlush(currentFtqPtr: FtqPtr, currentFtqOffset: UInt): Bool =
+    def needFlush(currentFtqPtr: FTQPtr, currentFtqOffset: UInt): Bool =
       (ftqPtr === currentFtqPtr && ftqOffset > currentFtqOffset) ||
         ftqPtr.isAfter(currentFtqPtr)
 
-    def sameInst(currentFtqPtr: FtqPtr, currentFtqOffset: UInt): Bool =
+    def sameInst(currentFtqPtr: FTQPtr, currentFtqOffset: UInt): Bool =
       (ftqPtr === currentFtqPtr) && (ftqOffset === currentFtqOffset)
 
     def fromDecodedInst(decodedInst: DecodedInst): Unit = {
@@ -981,7 +931,7 @@ object Bundles {
     val exceptionBits = UInt(params.exceptionBits.W)
 
     /** FTQ entry pointer; with `ftqOffset` it identifies the instruction after rename. */
-    val ftqPtr = new FtqPtr(params)
+    val ftqPtr = new FTQPtr
 
     /** Slot within the FTQ entry. */
     val ftqOffset = UInt(params.ftqOffsetWidth.W)
@@ -1116,7 +1066,7 @@ object Bundles {
     val fpWen           = Bool()
     val commitSelfFlush = Bool()
     val anchor          = Option.when(shape.alu || shape.branch)(new ansercore.backend.datapath.PcAnchor(params))
-    def ftqPtr: FtqPtr  = anchor.map(_.ftqPtr).getOrElse(0.U.asTypeOf(new FtqPtr(params)))
+    def ftqPtr: FTQPtr  = anchor.map(_.ftqPtr).getOrElse(0.U.asTypeOf(new FTQPtr))
     def ftqOffset: UInt = anchor.map(_.ftqOffset).getOrElse(0.U(params.ftqOffsetWidth.W))
     val lqIndex         = Option.when(shape.mem)(UInt(params.queueIndexWidth.W))
     val sqIndex         = Option.when(shape.mem)(UInt(params.queueIndexWidth.W))
@@ -1230,7 +1180,7 @@ object Bundles {
     val needsRoundingMode = Bool()
     val commitSelfFlush   = Bool()
     val pc                = UInt(params.pcWidth.W)
-    val ftqPtr            = new FtqPtr(params)
+    val ftqPtr            = new FTQPtr
     val ftqOffset         = UInt(params.ftqOffsetWidth.W)
 
     val predictTarget = UInt(params.pcWidth.W)
@@ -1290,7 +1240,7 @@ object Bundles {
     val replayInst      = Bool()
     val lqIdx           = UInt(params.queueIndexWidth.W)
     val sqIdx           = UInt(params.queueIndexWidth.W)
-    val ftqPtr          = new FtqPtr(params)
+    val ftqPtr          = new FTQPtr
     val ftqOffset       = UInt(params.ftqOffsetWidth.W)
     val trapValue       = UInt(params.xlen.W)
     val resolvedNextPc  = Valid(UInt(params.pcWidth.W))
@@ -1331,7 +1281,7 @@ object Bundles {
     val writeFpFlags    = Bool()
     val exceptionBits   = UInt(params.exceptionBits.W)
     val hasException    = Bool()
-    val ftqPtr          = new FtqPtr(params)
+    val ftqPtr          = new FTQPtr
 
     def fromExuOutput(source: ExuOutput): Unit = {
       intWen          := source.intWen

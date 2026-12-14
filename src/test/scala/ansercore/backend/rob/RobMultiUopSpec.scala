@@ -15,7 +15,7 @@ class RobMultiUopSpec extends AnyFlatSpec with ChiselScalatestTester with Matche
   private def idle(d: RobTestHarness): Unit                                                       = {
     zero(d.io.pcResponse);
     zero(d.io.enq.needAlloc); zero(d.io.enq.req); zero(d.io.writeback)
-    zero(d.io.redirectIn); zero(d.io.snapshotRestore); zero(d.io.bootPc)
+    zero(d.io.redirectIn); zero(d.io.snapshotRestore)
     zero(d.io.csr.interrupt); zero(d.io.csr.trapResponse.bits)
     d.io.restoreDone.poke(false.B); d.io.walkApplied.poke(true.B)
     d.io.flushAccepted.poke(true.B); d.io.nonSpecBusy.poke(false.B)

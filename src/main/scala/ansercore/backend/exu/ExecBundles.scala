@@ -1,5 +1,7 @@
 package ansercore.backend.exu
 
+import ansercore.frontend.ftq.FTQPtr
+
 import chisel3._
 import chisel3.util._
 import ansercore.backend.Bundles._
@@ -36,7 +38,7 @@ class ExecRequest(val params: BundleParams, val kind: String) extends Bundle {
   val pc                     = Option.when(kind == bju)(UInt(params.pcWidth.W))
   val imm                    = Option.when(kind == bju)(UInt(ImmPacking.width.W))
   val isRvc                  = Option.when(kind == bju)(Bool())
-  val ftqPtr                 = Option.when(kind == bju)(new FtqPtr(params))
+  val ftqPtr                 = Option.when(kind == bju)(new FTQPtr)
   val ftqOffset              = Option.when(kind == bju)(UInt(params.ftqOffsetWidth.W))
   val rm                     = Option.when(fpKind)(UInt(3.W))
   val fli                    = Option.when(kind == fp || kind == fp2)(UInt(5.W))
@@ -160,7 +162,7 @@ class ExecResult(val params: BundleParams, val kind: String) extends Bundle {
   val branchTaken                   = Option.when(kind == "bju")(Bool())
   val branchAccessFault             = Option.when(kind == "bju")(Bool())
   val branchRedirect                = Option.when(kind == "bju")(Bool())
-  val anchorPtr                     = Option.when(kind == "bju")(new FtqPtr(params))
+  val anchorPtr                     = Option.when(kind == "bju")(new FTQPtr)
   val anchorOffset                  = Option.when(kind == "bju")(UInt(params.ftqOffsetWidth.W))
   val exception                     = Option.when(kind == "control")(UInt(params.exceptionBits.W))
   val flush                         = Option.when(kind == "control")(Bool())

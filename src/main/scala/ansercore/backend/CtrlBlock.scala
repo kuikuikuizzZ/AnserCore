@@ -4,6 +4,8 @@
  */
 package ansercore.backend
 
+import ansercore.frontend.ifu.ibuffer.InstPacket
+
 import ansercore.backend.datapath.RegCacheFill
 import chisel3._
 import chisel3.util._
@@ -57,10 +59,11 @@ class CtrlBlockIO(val params: BundleParams = BundleParams()) extends Bundle {
   val restoreDone               = Output(Bool())
   val walkApplied               = Output(Bool())
   val redirectOut               = Output(Valid(new RenameRedirect(params)))
-  val frontendRedirect          = Output(Valid(new RobFlushInfo(params)))
+  val frontendRedirect          = Output(Valid(new ansercore.BackendRedirect))
+  val redirectIsInterrupt       = Output(Bool())
 
   // Frontend -> CtrlBlock.
-  val in            = Vec(params.renameWidth, Flipped(Decoupled(new StaticInst(params))))
+  val in            = Vec(params.renameWidth, Flipped(Decoupled(new InstPacket)))
   val disableFusion = Input(Bool())
 
   // CtrlBlock -> frontend .
@@ -110,6 +113,7 @@ class CtrlBlock(val params: BundleParams = BundleParams()) extends Module {
   io.robFlushAccepted                 := redirects.io.robAccepted
   io.branchAccepted                   := redirects.io.branchAccepted
   io.frontendRedirect                 := redirects.io.out
+  io.redirectIsInterrupt              := redirects.io.isInterrupt
   val controlRedirect = redirects.io.control
   io.redirectOut := controlRedirect
 

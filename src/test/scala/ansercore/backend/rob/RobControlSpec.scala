@@ -224,10 +224,10 @@ class RobControlSpec extends AnyFlatSpec with ChiselScalatestTester with Matcher
       d.io.head.value.poke(120.U); d.io.tail.flag.poke(true.B); d.io.tail.value.poke(12.U)
       d.io.branches(0).valid.poke(true.B); d.io.branches(0).bits.robIdx.poke(132.U)
       d.io.branches(1).valid.poke(true.B); d.io.branches(1).bits.robIdx.poke(125.U)
-      d.io.rob.valid.poke(true.B); d.io.rob.bits.robIdx.poke(125.U)
+      d.io.rob.valid.poke(true.B); d.io.rob.bits.ftqValid.poke(true.B); d.io.rob.bits.robIdx.poke(125.U)
       d.io.rob.bits.flushItself.poke(true.B); d.io.rob.bits.target.poke(0x8000.U)
       d.clock.step()
-      d.io.out.valid.expect(true.B); d.io.out.bits.target.expect(0x8000.U)
+      d.io.out.valid.expect(true.B); d.io.out.bits.target.expect(0x4000.U)
       d.io.control.bits.flushItself.expect(true.B)
       zero(d.io.rob)
       d.clock.step()
@@ -244,11 +244,11 @@ class RobControlSpec extends AnyFlatSpec with ChiselScalatestTester with Matcher
       d.io.tail.value.poke(2.U); d.io.preciseBoundaryPending.poke(true.B)
       d.io.branches(0).valid.poke(true.B); d.io.branches(0).bits.robIdx.poke(1.U)
       d.io.branchAccepted(0).expect(false.B); d.clock.step(); d.io.out.valid.expect(false.B)
-      d.io.rob.valid.poke(true.B); d.io.rob.bits.robIdx.poke(1.U)
+      d.io.rob.valid.poke(true.B); d.io.rob.bits.ftqValid.poke(true.B); d.io.rob.bits.robIdx.poke(1.U)
       d.io.rob.bits.flushItself.poke(true.B); d.io.rob.bits.target.poke(0x8000.U)
       d.io.robAccepted.expect(true.B); d.io.branchAccepted(0).expect(false.B)
       d.clock.step(); d.io.out.valid.expect(true.B)
-      d.io.out.bits.isBranch.expect(false.B); d.io.control.bits.flushItself.expect(true.B)
+      d.io.out.bits.mispredict.expect(false.B); d.io.control.bits.flushItself.expect(true.B)
     }
   }
 

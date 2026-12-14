@@ -55,7 +55,7 @@ class RobSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers {
     zero(dut.io.writeback)
     dut.io.lsq.mmioBusy.poke(false.B)
     zero(dut.io.csr.interrupt); zero(dut.io.csr.trapResponse.bits); dut.io.csr.trapResponse.valid.poke(false.B)
-    dut.io.csr.trapRequest.ready.poke(true.B); zero(dut.io.bootPc)
+    dut.io.csr.trapRequest.ready.poke(true.B)
     dut.io.nonSpecBusy.poke(false.B); dut.io.flushAccepted.poke(true.B)
     dut.io.csr.wfiEvent.poke(false.B)
     dut.io.csr.criticalErrorState.poke(false.B)
@@ -562,20 +562,14 @@ class RobSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers {
       }
     }
   }
-  it should "take empty ROB interrupts only with an initialized architectural PC" in {
+  it should "not create an interrupt boundary while the ROB is empty" in {
     test(new RobTestHarness(params)).withAnnotations(Seq(VerilatorBackendAnnotation)) { d =>
       resetRob(d)
       d.io.csr.interrupt.valid.poke(true.B); d.io.csr.interrupt.bits.cause.poke(11.U)
       d.io.csr.interrupt.bits.targetPrivilege.poke(3.U)
-      d.clock.step(3); d.io.csr.trapRequest.valid.expect(false.B)
-      d.io.bootPc.valid.poke(true.B); d.io.bootPc.bits.poke(0x2340.U)
-      d.clock.step(); d.io.bootPc.valid.poke(false.B)
-      d.io.preciseBoundaryPending.expect(true.B); d.clock.step()
-      d.io.csr.trapRequest.valid.expect(true.B); d.io.csr.trapRequest.bits.pc.expect(0x2340.U)
-      d.clock.step()
-      d.io.csr.trapResponse.valid.poke(true.B); d.io.csr.trapResponse.bits.flushStartRobIdx.poke(0.U)
-      d.io.csr.trapResponse.bits.target.poke(0x8000.U)
-      d.io.flushOut.valid.expect(true.B); d.io.flushOut.bits.ftqValid.expect(false.B)
+      d.clock.step(8)
+      d.io.csr.trapRequest.valid.expect(false.B)
+      d.io.preciseBoundaryPending.expect(false.B)
     }
   }
 

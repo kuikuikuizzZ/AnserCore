@@ -1,4 +1,6 @@
 package ansercore.backend
+
+import ansercore.frontend.ifu.ibuffer.InstPacket
 import chisel3._
 import chisel3.util._
 import chiseltest._
@@ -15,13 +17,16 @@ class BundleWidthProbe extends Module                                 {
   val io           = IO(Output(Bool())); io := true.B
   val p            = BundleParams()
   val c            = RobParams.from(p, 14)
-  require(new StaticInst(p).getWidth == 47)
-  require(new DecodedInst(p).getWidth == 149)
-  require(new DynInst(p).getWidth == 185)
+  require((new InstPacket).getWidth == 45)
+  require((new ansercore.frontend.ftq.FTQPosition).getWidth == 10)
+  require((new ansercore.BackendRedirect).getWidth == 60)
+  require((new ansercore.BackendFrontendIO).getWidth == 786)
+  require(new DecodedInst(p).getWidth == 150)
+  require(new DynInst(p).getWidth == 186)
   require(new LsqAllocRequest(p).getWidth == 43)
   require(new RobPendingBoundary(p).getWidth == 92)
   val widths       = Seq(
-    "StaticInst"                -> new StaticInst(p).getWidth,
+    "InstPacket"                -> (new InstPacket).getWidth,
     "DecodedInst"               -> new DecodedInst(p).getWidth,
     "ROB entry"                 -> new RobEntry(p).getWidth,
     "Commit info"               -> new RobCommitInfo(p).getWidth,
@@ -74,7 +79,7 @@ class BundleWidthProbe extends Module                                 {
   require(new ExecResult(p, "control").getWidth == 100)
   require(new RobCommitIO(p, c).getWidth == 154)
   require(new TrapRequest(p).getWidth == 145)
-  require(new RobBoundaryInfo(p).getWidth == 155)
+  require(new RobBoundaryInfo(p).getWidth == 156)
   require(new IssuePayload(p).getWidth <= 67)
   require(new LsqAllocation(p).getWidth == 59)
   require(new AnsLsuResult(p).getWidth == 102)

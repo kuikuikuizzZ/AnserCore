@@ -1,5 +1,7 @@
 package ansercore.backend
 
+import ansercore.frontend.ifu.ibuffer.InstPacket
+
 import chisel3._
 import chisel3.util._
 import chiseltest._
@@ -46,14 +48,13 @@ private class InterruptObservedBackend(allowTerminalFault: Boolean = false) exte
 private class MmioInterruptHarness(faultFirstTransaction: Boolean = false) extends Module {
   val p       = BundleParams()
   val io      = IO(new Bundle {
-    val ftqPublish         = Flipped(Decoupled(new ansercore.backend.datapath.FtqBlock(p)))
-    val ftqRestartPtr      = Output(Valid(new FtqPtr(p)))
-    val in                 = Vec(p.renameWidth, Flipped(Decoupled(new StaticInst(p))))
+    val predQuery          = Vec(5, new ansercore.frontend.FTQPredQueryIO)
+    val in                 = Vec(p.renameWidth, Flipped(Decoupled(new InstPacket)))
     val mtip               = Input(Bool())
     val allowGrant         = Input(Bool())
     val finish             = Input(Bool())
     val debug              = Output(new BackendDebugIO(p))
-    val redirect           = Output(Valid(new RobFlushInfo(p)))
+    val redirect           = Output(Valid(new ansercore.BackendRedirect))
     val trap               = Output(Valid(new TrapRequest(p)))
     val trapFire           = Output(Bool())
     val interrupt          = Output(Bool())
@@ -70,18 +71,15 @@ private class MmioInterruptHarness(faultFirstTransaction: Boolean = false) exten
     val storeValue         = Output(UInt(p.xlen.W))
   })
   val backend = Module(new InterruptObservedBackend(allowTerminalFault = faultFirstTransaction))
-  backend.io.ftqPublish    <> io.ftqPublish
-  io.ftqRestartPtr         := backend.io.ftqRestartPtr
-  backend.io.in            <> io.in
-  backend.io.platform      := 0.U.asTypeOf(backend.io.platform)
-  backend.io.platform.mtip := io.mtip
-  backend.io.bootPc.valid  := true.B
-  backend.io.bootPc.bits   := 0x1000.U
-  io.debug                 := backend.io.debug
-  io.redirect              := backend.io.frontendRedirect
-  io.trap                  := backend.observe.trap
-  io.trapFire              := backend.observe.trapFire
-  io.interrupt             := backend.observe.interrupt
+  io.predQuery                <> backend.io.frontend.predQuery
+  backend.io.frontend.fromIFU <> io.in
+  backend.io.platform         := 0.U.asTypeOf(backend.io.platform)
+  backend.io.platform.mtip    := io.mtip
+  io.debug                    := backend.io.debug
+  io.redirect                 := backend.io.frontend.redirect
+  io.trap                     := backend.observe.trap
+  io.trapFire                 := backend.observe.trapFire
+  io.interrupt                := backend.observe.interrupt
 
   val mem = backend.io.mem
   mem.feedback                  := 0.U.asTypeOf(mem.feedback)
@@ -213,23 +211,28 @@ class MmioInterruptSpec extends AnyFlatSpec with ChiselScalatestTester with Matc
 
   private class Driver(d: MmioInterruptHarness, expectInterrupt: Boolean = true) {
     val ftq                                                                       =
-      new FtqTestDriver(d.io.ftqPublish, d.io.ftqRestartPtr, d.io.redirect, d.clock, d.io.in, Some(() => step()))
+      new FtqTestDriver(d.io.predQuery, d.io.redirect, d.clock)
     var traps                                                                     = 0
     var trapPcs                                                                   = Vector.empty[BigInt]
     var redirects                                                                 = Vector.empty[(BigInt, Boolean)]
     var commits                                                                   = 0
     def step(n: Int = 1): Unit                                                    = for (_ <- 0 until n) {
+      ftq.respond()
       ftq.observe()
       if (d.io.trapFire.peek().litToBoolean) {
         traps += 1; trapPcs :+= d.io.trap.bits.pc.peek().litValue
         d.io.trap.bits.isInterrupt.expect(expectInterrupt.B)
       }
       if (d.io.redirect.valid.peek().litToBoolean) {
-        redirects :+= ((d.io.redirect.bits.target.peek().litValue, d.io.redirect.bits.isInterrupt.peek().litToBoolean))
-        d.io.redirect.bits.replayInst.expect(false.B)
+        redirects :+= ((
+          (d.io.redirect.bits.target.peek().litValue << 1),
+          d.io.debug.redirectIsInterrupt.peek().litToBoolean,
+        ))
+        d.io.redirect.bits.fetchAction.peek().litValue should not be BigInt(0)
       }
       commits += d.io.debug.robCommits.commitValid.count(_.peek().litToBoolean)
       d.clock.step()
+      ftq.respond()
     }
     def until(condition: => Boolean): Unit                                        = {
       var elapsed = 0
@@ -240,12 +243,12 @@ class MmioInterruptSpec extends AnyFlatSpec with ChiselScalatestTester with Matc
       d.io.in.foreach { x => x.valid.poke(false.B); IssueTestUtils.zero(x.bits) }
       // This scenario models a frontend that predicted MRET's target and already fetched the MMIO.
       // Publish that control-flow edge before either instruction enters the backend.
-      if (instr == mret) younger.foreach(instruction => ftq.publish(pc, 0, instruction.pc, taken = true))
-      d.io.in(0).valid.poke(true.B); d.io.in(0).bits.instr.poke(instr.U);
+      if (instr == mret) younger.foreach(instruction => ftq.predictTaken(pc, instruction.pc))
+      d.io.in(0).valid.poke(true.B); d.io.in(0).bits.inst.poke(instr.U);
       ftq.anchor(d.io.in(0).bits, pc)
       younger.foreach { instruction =>
         d.io.in(1).valid.poke(true.B)
-        d.io.in(1).bits.instr.poke(instruction.bits.U);
+        d.io.in(1).bits.inst.poke(instruction.bits.U);
         ftq.anchor(d.io.in(1).bits, instruction.pc)
       }
       until(d.io.in(0).ready.peek().litToBoolean)

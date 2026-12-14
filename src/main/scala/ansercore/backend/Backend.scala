@@ -1,6 +1,6 @@
 /* AnserCore backend composition root (design section 4.1). CtrlBlock contains Decode, the T1 holding stage, Rename
  * and Dispatch; CSR, ROB, IQ, Scheduler and DataPath connect internally, while the LSU uses the mem interface.
- * External ports carry frontend instructions and redirects, platform interrupts, time, boot PC and memory
+ * External ports carry frontend instructions, FTQ queries and redirects, platform interrupts, time and memory
  * protocols. Commit and scheduling feedback stay internal; debug views expose state for tests. Csr handles real
  * CSR instructions and precise traps, and ROB retirement boundaries produce redirects. Memory and maintenance
  * operations use mem permission/completion handshakes; ordinary arithmetic EXUs remain bring-up stubs.
@@ -17,8 +17,9 @@ import ansercore.backend.dispatch._
 import ansercore.backend.exu.ExuBlockStub
 import ansercore.backend.exu.csr._
 import ansercore.backend.issue._
+import ansercore.frontend._
 import ansercore.backend.rename._
-import ansercore.backend.rob.{Rob, RobCommitIO, RobDebugIO, RobFlushInfo, RobParams}
+import ansercore.backend.rob.{Rob, RobCommitIO, RobDebugIO, RobParams}
 
 /** Backend debug view for bring-up; excluded from functional handshakes. */
 class BackendDebugIO(override val params: BundleParams = BundleParams()) extends CtrlBlockDebugIO(params) {
@@ -30,55 +31,41 @@ class BackendDebugIO(override val params: BundleParams = BundleParams()) extends
   val iqEnq = Output(Vec(DispatchParams.IQEnqSum, Valid(new ansercore.backend.issue.ScheduleRequest(params))))
 
   /** Read-only DataPath performance counters. */
-  val issuePerf    = MixedVec(IssueParams.allIQs.map(new IssueQueuePerf(_)))
-  val datapathPerf = Output(new DataPathPerf(params))
-  val csr          = Output(new CsrState)
-  val rob          = Output(new RobDebugIO(params, RobParams.from(params)))
-  val robCommits   = Output(new RobCommitIO(params, RobParams.from(params)))
-}
-
-class FtqCommitInfo(val params: BundleParams) extends Bundle {
-  val ftqPtr    = new FtqPtr(params)
-  val ftqOffset = UInt(params.ftqOffsetWidth.W)
+  val issuePerf           = MixedVec(IssueParams.allIQs.map(new IssueQueuePerf(_)))
+  val datapathPerf        = Output(new DataPathPerf(params))
+  val csr                 = Output(new CsrState)
+  val rob                 = Output(new RobDebugIO(params, RobParams.from(params)))
+  val redirectIsInterrupt = Bool()
+  val robCommits          = Output(new RobCommitIO(params, RobParams.from(params)))
 }
 
 /** Backend frontend and LSU protocol ports; external harnesses supply test stubs. */
 class BackendIO(val params: BundleParams = BundleParams()) extends Bundle {
-  // Frontend -> backend.
-  val in = Vec(params.renameWidth, Flipped(Decoupled(new StaticInst(params))))
-
-  val ftqPublish    = Flipped(Decoupled(new FtqBlock(params)))
-  val ftqRestartPtr = Output(Valid(new FtqPtr(params)))
-
-  // Backend -> frontend.
-  val stallReason      = Output(new RenameStallReason)
-  val frontendRedirect = Output(Valid(new RobFlushInfo(params)))
-  val ftqCommit        = Output(Valid(new FtqCommitInfo(params)))
+  val frontend    = new ansercore.BackendFrontendIO
+  val stallReason = Output(new RenameStallReason)
 
   val platform = Input(new CsrPlatformIO)
-  val bootPc   = Input(Valid(UInt(params.pcWidth.W)))
   val mem      = new BackendMemIO(params)
   val debug    = Output(new BackendDebugIO(params))
 }
 
 class Backend(val params: BundleParams = BundleParams(), val csrParams: CsrParams = CsrParams()) extends Module {
+  require(params.renameWidth == FrontendParameters.decodeWidth && params.pcWidth == 64 && params.instructionWidth == 32)
   val io = IO(new BackendIO(params))
 
   val ctrlBlock = Module(new CtrlBlock(params))
 
   // ---- frontend interface ----
   for (lane <- 0 until params.renameWidth) {
-    ctrlBlock.io.in(lane).valid := io.in(lane).valid
-    ctrlBlock.io.in(lane).bits  := io.in(lane).bits
-    io.in(lane).ready           := ctrlBlock.io.in(lane).ready
+    ctrlBlock.io.in(lane).valid     := io.frontend.fromIFU(lane).valid
+    ctrlBlock.io.in(lane).bits      := io.frontend.fromIFU(lane).bits
+    io.frontend.fromIFU(lane).ready := ctrlBlock.io.in(lane).ready
   }
   io.stallReason := ctrlBlock.io.stallReason
 
   // ---- internal backend modules ----
-  val pcService = Module(new PcTargetMem(params))
-  pcService.io.publish  <> io.ftqPublish
-  pcService.io.redirect := ctrlBlock.io.frontendRedirect
-  io.ftqRestartPtr      := pcService.io.restart
+  val pcService = Module(new FrontendPcService(params))
+  io.frontend.predQuery <> pcService.io.predQuery
   val csr = Module(new Csr(params, csrParams))
   val rob = Module(
     new Rob(
@@ -88,10 +75,11 @@ class Backend(val params: BundleParams = BundleParams(), val csrParams: CsrParam
     )
   )
 
-  pcService.io.retire       := rob.io.pcQuery
-  rob.io.pcResponse         := pcService.io.response
-  pcService.io.xretTarget   := csr.io.xretTarget
-  csr.io.xretTargetConsumed := pcService.io.xretTargetConsumed
+  pcService.io.retire           := rob.io.pcQuery
+  rob.io.pcResponse             := pcService.io.response
+  rob.io.pcResponseIsSequential := pcService.io.responseIsSequential
+  pcService.io.xretTarget       := csr.io.xretTarget
+  csr.io.xretTargetConsumed     := pcService.io.xretTargetConsumed
 
   // One registered redirect is broadcast to frontend, ROB, Rename and execution.
   rob.io.redirectIn                      := ctrlBlock.io.redirectOut
@@ -104,9 +92,8 @@ class Backend(val params: BundleParams = BundleParams(), val csrParams: CsrParam
   ctrlBlock.io.robRecovering             := rob.io.recovering
   ctrlBlock.io.robRestore                := rob.io.restore
   ctrlBlock.io.snapshotCapture           := rob.io.snapshotCapture
-  io.frontendRedirect                    := ctrlBlock.io.frontendRedirect
+  io.frontend.redirect                   := ctrlBlock.io.frontendRedirect
   io.mem.commit                          <> rob.io.lsq
-  rob.io.bootPc                          := io.bootPc
   rob.io.flushAccepted                   := ctrlBlock.io.robFlushAccepted
   ctrlBlock.io.robPreciseBoundaryPending := rob.io.preciseBoundaryPending
   rob.io.csr.interrupt                   := csr.io.interrupt
@@ -165,6 +152,36 @@ class Backend(val params: BundleParams = BundleParams(), val csrParams: CsrParam
   csr.io.result.ready                    := exuBlock.io.controlResult.ready
   maintenance.io.result.ready            := exuBlock.io.controlResult.ready && !csr.io.result.valid
   assert(!(csr.io.result.valid && maintenance.io.result.valid))
+
+  // Retain only the identity of an accepted FENCE.I until its retirement redirect.
+  val fencePending = RegInit(false.B)
+  val fenceRetired = RegInit(false.B)
+  val fenceOwner   = Reg(UInt(params.robIndexWidth.W))
+  when(maintenance.io.request.fire && maintenance.io.request.bits.op.get === FenceOpType.fenceI) {
+    assert(!fencePending, "only one FENCE.I transaction may be outstanding")
+    fencePending := true.B
+    fenceRetired := false.B
+    fenceOwner   := maintenance.io.request.bits.robIdx
+  }
+  when(maintenance.io.result.fire && maintenance.io.result.bits.exceptionBits.orR) {
+    fencePending := false.B
+  }
+  for (lane <- 0 until params.commitWidth) {
+    when(
+      fencePending && rob.io.commits.commitValid(lane) &&
+        (rob.io.commits.base + lane.U)(params.robIndexWidth - 1, 0) === fenceOwner
+    ) {
+      fenceRetired := true.B
+    }
+  }
+  io.frontend.fencei := fencePending && fenceRetired && ctrlBlock.io.frontendRedirect.valid &&
+    !ctrlBlock.io.frontendRedirect.bits.mispredict
+  when(
+    io.frontend.fencei || (fencePending && !fenceRetired && IssueUtils.needFlush(fenceOwner, ctrlBlock.io.redirectOut))
+  ) {
+    fencePending := false.B
+    fenceRetired := false.B
+  }
 
   rob.io.writeback                := wbDp.io.toRob
   ctrlBlock.io.branchRedirects(0) := wbDp.io.redirect
@@ -384,28 +401,33 @@ class Backend(val params: BundleParams = BundleParams(), val csrParams: CsrParam
   io.mem.lsqEnq.req    := ctrlBlock.io.lsqEnq.req
 
   // ---- debug mirrors ----
-  io.debug.t1Valid       := ctrlBlock.io.debug.t1Valid
-  io.debug.renameInValid := ctrlBlock.io.debug.renameInValid
-  io.debug.renameInReady := ctrlBlock.io.debug.renameInReady
-  io.debug.renameIn      := ctrlBlock.io.debug.renameIn
-  io.debug.intRat        := ctrlBlock.io.debug.intRat
-  io.debug.fpRat         := ctrlBlock.io.debug.fpRat
-  io.debug.fusionInfo    := ctrlBlock.io.debug.fusionInfo
-  io.debug.dispatch      := ctrlBlock.io.debug.dispatch
-  io.debug.trapInstInfo  := ctrlBlock.io.trapInstInfo
-  io.debug.datapathPerf  := dataPath.io.perf
+  io.debug.t1Valid             := ctrlBlock.io.debug.t1Valid
+  io.debug.renameInValid       := ctrlBlock.io.debug.renameInValid
+  io.debug.renameInReady       := ctrlBlock.io.debug.renameInReady
+  io.debug.renameIn            := ctrlBlock.io.debug.renameIn
+  io.debug.intRat              := ctrlBlock.io.debug.intRat
+  io.debug.fpRat               := ctrlBlock.io.debug.fpRat
+  io.debug.fusionInfo          := ctrlBlock.io.debug.fusionInfo
+  io.debug.dispatch            := ctrlBlock.io.debug.dispatch
+  io.debug.trapInstInfo        := ctrlBlock.io.trapInstInfo
+  io.debug.datapathPerf        := dataPath.io.perf
   for {
     (schedulerIO, sp) <- schedulerPorts
     (q, i)            <- sp.iqs.zipWithIndex
   } {
     io.debug.issuePerf(IssueParams.allIQs.indexOf(q)) := schedulerIO.perf(i)
   }
-  io.debug.rob           := rob.io.debug
-  io.debug.robCommits    := rob.io.commits
-  io.ftqCommit.valid     := rob.io.commits.commitValid.asUInt.orR
+  io.debug.redirectIsInterrupt := ctrlBlock.io.redirectIsInterrupt
+  io.debug.rob                 := rob.io.debug
+  io.debug.robCommits          := rob.io.commits
+  val ftqCommit = Module(new ansercore.backend.rob.RobFtqCommit)
+  ftqCommit.io.retired.valid := rob.io.commits.commitValid.asUInt.orR
   val lastCommit = PriorityMux(rob.io.commits.commitValid.zip(rob.io.commits.info).reverse)
-  io.ftqCommit.bits.ftqPtr    := lastCommit.ftqPtr
-  io.ftqCommit.bits.ftqOffset := lastCommit.ftqOffset
+  ftqCommit.io.retired.bits.ptr    := lastCommit.ftqPtr
+  ftqCommit.io.retired.bits.offset := lastCommit.ftqOffset
+  ftqCommit.io.defer               := rob.io.pcQuery.valid && rob.io.pcQuery.bits.successor
+  ftqCommit.io.redirect            := ctrlBlock.io.frontendRedirect
+  io.frontend.commit               := ftqCommit.io.commit
 
   for (port <- 0 until DispatchParams.IQEnqSum) {
     io.debug.iqEnq(port).valid := ctrlBlock.io.toIssueQueues(port).valid
