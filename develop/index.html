@@ -3,7 +3,7 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="索引" href="../genindex.html"><link rel="search" title="搜索" href="../search.html"><link rel="prev" title="MSHR 控制模块" href="../microarchitecture/04-cache-subsystem/mshrctrl.html">
+<link rel="index" title="索引" href="../genindex.html"><link rel="search" title="搜索" href="../search.html"><link rel="prev" title="Compact CHI 协议环境" href="../microarchitecture/04-cache-subsystem/compactchi.html">
 
     <!-- Generated with Sphinx 9.1.0 and Furo 2025.12.19 -->
         <title>AnserCore 编程风格规范 - AnserCore 文档</title>
@@ -199,9 +199,10 @@
 <li class="toctree-l1"><a class="reference internal" href="../microarchitecture/index.html">微架构概述</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../microarchitecture/01-frontend/index.html">前端</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../microarchitecture/02-backend/index.html">后端</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../microarchitecture/03-memory-system/index.html">仿存</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../microarchitecture/03-memory-system/index.html">访存</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../microarchitecture/04-cache-subsystem/index.html">缓存子系统</a><input aria-label="Toggle navigation of 缓存子系统" class="toctree-checkbox" id="toctree-checkbox-1" name="toctree-checkbox-1" role="switch" type="checkbox"/><label for="toctree-checkbox-1"><span class="icon"><svg><use href="#svg-arrow-right"></use></svg></span></label><ul>
 <li class="toctree-l2"><a class="reference internal" href="../microarchitecture/04-cache-subsystem/mshrctrl.html">MSHR 控制模块</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../microarchitecture/04-cache-subsystem/compactchi.html">Compact CHI 协议环境</a></li>
 </ul>
 </li>
 </ul>
@@ -274,22 +275,22 @@
 <tr class="row-even"><td class="text-left"><p>find GCD</p></td>
 <td class="text-left"><p>FindGCD</p></td>
 <td class="text-left"><p>findGCD</p></td>
-<td class="text-left"><p>~~findGcd~~</p></td>
+<td class="text-left"><p><s>findGcd</s></p></td>
 </tr>
 <tr class="row-odd"><td class="text-left"><p>state for FSM</p></td>
 <td class="text-left"><p>StateForFSM</p></td>
 <td class="text-left"><p>stateForFSM</p></td>
-<td class="text-left"><p>~~stateForFsm~~</p></td>
+<td class="text-left"><p><s>stateForFsm</s></p></td>
 </tr>
 <tr class="row-even"><td class="text-left"><p>mock dut</p></td>
 <td class="text-left"><p>MockDUT</p></td>
 <td class="text-left"><p>mockDUT</p></td>
-<td class="text-left"><p>~~MockDut~~</p></td>
+<td class="text-left"><p><s>MockDut</s></p></td>
 </tr>
 <tr class="row-odd"><td class="text-left"><p>FIFO Generator</p></td>
 <td class="text-left"><p>FIFOGenerator</p></td>
 <td class="text-left"><p>fifoGenerator</p></td>
-<td class="text-left"><p>~~FifoGenerator~~</p></td>
+<td class="text-left"><p><s>FifoGenerator</s></p></td>
 </tr>
 </tbody>
 </table>
@@ -329,23 +330,12 @@
 </pre></div>
 </div>
 </section>
-<section id="module-private-val-private-def">
-<h3>补充 3：Module 内禁止 <code class="docutils literal notranslate"><span class="pre">private</span> <span class="pre">val</span></code> 和 <code class="docutils literal notranslate"><span class="pre">private</span> <span class="pre">def</span></code><a class="headerlink" href="#module-private-val-private-def" title="链接到此标题。">¶</a></h3>
-<p>在 Chisel <code class="docutils literal notranslate"><span class="pre">Module</span></code>（含 <code class="docutils literal notranslate"><span class="pre">RawModule</span></code>、<code class="docutils literal notranslate"><span class="pre">MultiIOModule</span></code>、<code class="docutils literal notranslate"><span class="pre">BlackBox</span></code> 等子类）内部声明的所有 <code class="docutils literal notranslate"><span class="pre">val</span></code>、<code class="docutils literal notranslate"><span class="pre">def</span></code> 成员——包括信号、寄存器、子模块、参数、局部常量和辅助方法——一律直接使用 <code class="docutils literal notranslate"><span class="pre">val</span></code>/<code class="docutils literal notranslate"><span class="pre">def</span></code>，禁止声明为 <code class="docutils literal notranslate"><span class="pre">private</span> <span class="pre">val</span></code>/<code class="docutils literal notranslate"><span class="pre">private</span> <span class="pre">def</span></code>。</p>
-<p><code class="docutils literal notranslate"><span class="pre">private</span></code> 是 Scala 的访问控制，不会改变 Chisel 的硬件语义，模块边界始终由 <code class="docutils literal notranslate"><span class="pre">io</span></code> 决定；在 Module 内使用 <code class="docutils literal notranslate"><span class="pre">private</span></code> 只会让内部信号、子模块和辅助方法无法被父模块或测试观察，增加无意义的修饰噪声。</p>
-<div class="highlight-scala notranslate"><div class="highlight"><pre><span></span><span class="kd">val</span><span class="w"> </span><span class="n">issueValid</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Wire</span><span class="p">(</span><span class="nc">Bool</span><span class="p">())</span><span class="w">             </span><span class="c1">// good</span>
-<span class="k">private</span><span class="w"> </span><span class="kd">val</span><span class="w"> </span><span class="n">issueValid</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Wire</span><span class="p">(</span><span class="nc">Bool</span><span class="p">())</span><span class="w">     </span><span class="c1">// forbidden in Module</span>
-
-<span class="k">def</span><span class="w"> </span><span class="nf">toMask</span><span class="p">(</span><span class="n">ports</span><span class="p">:</span><span class="w"> </span><span class="nc">Vec</span><span class="p">[</span><span class="nc">Valid</span><span class="p">[</span><span class="nc">UInt</span><span class="p">]]):</span><span class="w"> </span><span class="nc">UInt</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">...</span>
-<span class="k">private</span><span class="w"> </span><span class="k">def</span><span class="w"> </span><span class="nf">toMask</span><span class="p">(</span><span class="n">ports</span><span class="p">:</span><span class="w"> </span><span class="nc">Vec</span><span class="p">[</span><span class="nc">Valid</span><span class="p">[</span><span class="nc">UInt</span><span class="p">]]):</span><span class="w"> </span><span class="nc">UInt</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">...</span><span class="w">  </span><span class="c1">// forbidden in Module</span>
-</pre></div>
-</div>
-<p>该约束仅针对 Module：普通 Scala <code class="docutils literal notranslate"><span class="pre">class</span></code>/<code class="docutils literal notranslate"><span class="pre">object</span></code>、<code class="docutils literal notranslate"><span class="pre">Bundle</span></code>、测试套件中的 <code class="docutils literal notranslate"><span class="pre">private</span> <span class="pre">val</span></code>/<code class="docutils literal notranslate"><span class="pre">private</span> <span class="pre">def</span></code> 不受限制。</p>
-</section>
 </section>
 <section id="c-c">
 <h2>C/C++ 语法风格<a class="headerlink" href="#c-c" title="链接到此标题。">¶</a></h2>
-<p>对于 C/C++ 语言，AnserCore 项目将会使用 Clang 格式化工具的 LLVM 预设风格。</p>
+<p>对于 C/C++ 语言，AnserCore 项目要求遵循 <a class="reference external" href="https://libc.llvm.org/dev/code_style.html">The LLVM C Library Code Style</a>，并使用 Clang 格式化工具的 LLVM 预设风格进行检查。</p>
+<p>函数、方法、参数和普通变量（含数据成员）使用 <code class="docutils literal notranslate"><span class="pre">snake_case</span></code>。<code class="docutils literal notranslate"><span class="pre">const</span></code> 和 <code class="docutils literal notranslate"><span class="pre">constexpr</span></code> 常量使用 <code class="docutils literal notranslate"><span class="pre">UPPER_SNAKE_CASE</span></code>，枚举值按常量命名。内部类型使用 <code class="docutils literal notranslate"><span class="pre">PascalCase</span></code>，类型名中的首字母缩写保留全大写，例如 <code class="docutils literal notranslate"><span class="pre">SoftMMU</span></code> 中的 <code class="docutils literal notranslate"><span class="pre">MMU</span></code> 和 <code class="docutils literal notranslate"><span class="pre">DPIModule</span></code> 中的 <code class="docutils literal notranslate"><span class="pre">DPI</span></code>。DPI 导出符号和第三方接口沿用调用方约定的拼写。</p>
+<p>C++ 源码按功能划分目录。源码目录名和文件主名使用 <code class="docutils literal notranslate"><span class="pre">lower_snake_case</span></code>，缩写也用小写，例如 <code class="docutils literal notranslate"><span class="pre">soft_mmu/</span></code> 和 <code class="docutils literal notranslate"><span class="pre">page_table.hpp</span></code>。实现文件使用 <code class="docutils literal notranslate"><span class="pre">.cpp</span></code>，头文件使用 <code class="docutils literal notranslate"><span class="pre">.hpp</span></code>。同一组件的头文件和实现文件使用相同的主名，例如 <code class="docutils literal notranslate"><span class="pre">page_table.hpp</span></code> 和 <code class="docutils literal notranslate"><span class="pre">page_table.cpp</span></code>。C/C++ 子项目顶层名称可以使用 <code class="docutils literal notranslate"><span class="pre">kebab-case</span></code>，例如 <code class="docutils literal notranslate"><span class="pre">rtl-sim</span></code>。</p>
 </section>
 </section>
 
@@ -355,14 +345,14 @@
         
         <div class="related-pages">
           
-          <a class="prev-page" href="../microarchitecture/04-cache-subsystem/mshrctrl.html">
+          <a class="prev-page" href="../microarchitecture/04-cache-subsystem/compactchi.html">
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
               <div class="page-info">
                 <div class="context">
                   <span>Previous</span>
                 </div>
                 
-                <div class="title">MSHR 控制模块</div>
+                <div class="title">Compact CHI 协议环境</div>
                 
               </div>
             </a>
@@ -401,7 +391,6 @@
 <li><a class="reference internal" href="#chisel">Chisel 语法风格</a><ul>
 <li><a class="reference internal" href="#id1">调整 1：大驼峰命名</a></li>
 <li><a class="reference internal" href="#id2">补充 2：寄存器</a></li>
-<li><a class="reference internal" href="#module-private-val-private-def">补充 3：Module 内禁止 <code class="docutils literal notranslate"><span class="pre">private</span> <span class="pre">val</span></code> 和 <code class="docutils literal notranslate"><span class="pre">private</span> <span class="pre">def</span></code></a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#c-c">C/C++ 语法风格</a></li>
