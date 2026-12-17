@@ -160,6 +160,8 @@
         pre-commit = {
           settings = {
             package = pkgs.prek;
+            # Preserve upstream SoftFloat sources byte-for-byte.
+            excludes = ["^rtl-sim/ext/softfloat/"];
             hooks = {
               # pre-commit built-in hooks
               check-yaml.enable = true;
@@ -188,7 +190,7 @@
                 language = "system";
                 files = "^rtl-sim/.*[.](cpp|hpp)$";
                 excludes = ["^rtl-sim/platform/verilator/verilator[.]cpp$"]; # Needs generated VTop.h.
-                entry = ''sh -c 'exec ${pkgs.clang-tools}/bin/clang-tidy --quiet "$@" -- -Irtl-sim' --'';
+                entry = ''sh -c 'exec ${pkgs.clang-tools}/bin/clang-tidy --quiet "$@" -- -std=c++20 -Irtl-sim -Irtl-sim/ext/softfu/include -isystem rtl-sim/ext/softfloat' --'';
               };
 
               # prek runs `uv python find --python-preference managed` for pygrep hooks; provide uv, python3, and UV_LIBC=gnu
@@ -256,7 +258,7 @@
             includes = ["*.rst"];
           };
 
-          settings.excludes = ["LICENSES/*" "LICENSE"];
+          settings.excludes = ["LICENSES/*" "LICENSE" "rtl-sim/ext/softfloat/*"];
         };
       };
 

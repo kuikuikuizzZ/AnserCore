@@ -1,5 +1,11 @@
 version = 1
 
+# RISC-V SoftFloat sources preserved from frontend-refactor, tree 0c066232.
+[[annotations]]
+path = ["rtl-sim/ext/softfloat/*"]
+SPDX-FileCopyrightText = "2011-2017 The Regents of the University of California"
+SPDX-License-Identifier = "BSD-3-Clause"
+
 # Project configuration and automation files use the Mulan PSL v2 license.
 [[annotations]]
 path = [

@@ -1,16 +1,15 @@
-//| mill-version: 0.12.11
+//| mill-version: 1.1.2
 
 package build
 
 import mill._
-import mill.scalalib._
-import mill.scalalib.TestModule.ScalaTest
 import mill.scalalib.scalafmt.ScalafmtModule
+import mill.scalalib.TestModule.ScalaTest
+import mill.scalalib._
 
-object ansercore extends ScalaModule with ScalafmtModule {
+object ansercore extends ScalaModule with ScalafmtModule { m =>
   override def scalaVersion = "2.13.18"
-
-  override def sources = T.sources(T.workspace / "src" / "main" / "scala")
+  override def mainClass    = Some("ansercore.Main")
 
   override def scalacOptions = Seq(
     "-language:reflectiveCalls",
@@ -19,21 +18,12 @@ object ansercore extends ScalaModule with ScalafmtModule {
     "-Xcheckinit",
   )
 
-  override def ivyDeps             = Agg(ivy"org.chipsalliance::chisel:7.16.0")
-  override def scalacPluginIvyDeps = Agg(ivy"org.chipsalliance:::chisel-plugin:7.16.0")
+  override def mvnDeps             = Seq(mvn"org.chipsalliance::chisel:7.16.0")
+  override def scalacPluginMvnDeps = Seq(mvn"org.chipsalliance:::chisel-plugin:7.16.0")
 
-  // chiseltest 6 uses Chisel 6 internals. Compile the same RTL separately for these regressions.
-  // Production elaboration uses Chisel 7 above.
-  object test extends ScalaModule with TestModule.ScalaTest with ScalafmtModule {
-    override def scalaVersion = "2.13.16"
-    override def scalacOptions = ansercore.scalacOptions()
-    override def scalacPluginIvyDeps = Agg(ivy"org.chipsalliance:::chisel-plugin:6.7.0")
-    override def sources = T.sources(T.workspace / "src" / "main" / "scala", T.workspace / "src" / "test" / "scala")
-
-    override def ivyDeps = Agg(
-      ivy"org.chipsalliance::chisel:6.7.0",
-      ivy"edu.berkeley.cs::chiseltest:6.0.0",
-      ivy"org.scalatest::scalatest:3.2.19",
+  object test extends ScalaTests with TestModule.ScalaTest with ScalafmtModule {
+    override def mvnDeps = m.mvnDeps() ++ Seq(
+      mvn"org.scalatest::scalatest::3.2.19"
     )
   }
 }

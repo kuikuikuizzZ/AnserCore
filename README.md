@@ -47,6 +47,7 @@ just core-sim
 
 Note that `just setup` is **required** before the first build or simulation run; rerun it if you run into dependency or configuration issues.
 
+<<<<<<< HEAD
 ## Acknowledgements
 
 AnserCore is a processor core derived directly from the Kunminghu microarchitecture of [XiangShan](https://github.com/OpenXiangShan/XiangShan), through a combination of design simplification, module rewrites, and partial code reuse. We use the same technology stack as XiangShan. We are deeply grateful to the XiangShan Project and its contributors for making such a high-quality, high-performance processor design openly available for us to study and build upon.
@@ -58,10 +59,50 @@ AnserCore is under heavy development. We are still in the process of reviewing a
 We also perform preliminary automated license, copyright, and code similarity checks in our CI pipeline. The results are provided for reference and may not capture all instances of upstream code reuse.
 
 We especially welcome feedback from contributors to XiangShan and other upstream projects. If you identify any missing or incorrect attribution, licensing issues, or other concerns, please feel free to [open an issue](https://github.com/Yakkhini/AnserCore/issues).
+=======
+## RTL development and tests
+
+The frontend and backend share `ansercore/src` and the Mill 1.1.2 / Scala 2.13.18 /
+Chisel 7.16.0 toolchain. Tests live in `ansercore/test/src` and use native ChiselSim
+with the same production RTL; no separate Chisel 6 build is used.
+
+Inside `nix develop`:
+
+```sh
+just check
+just test-only ansercore.backend.rob.RobFtqCommitSpec
+just test
+just sv-backend
+just sv-frontend-backend
+```
+
+RTL unit tests and generation do not require DRAMsim3 setup. The existing
+`just setup` and `just core-sim` recipes retain the reference simulator workflow.
+`just sv-frontend-backend` generates the real composition with MMU, ICache-L2,
+platform and LSU ports exposed; it does not supply a complete memory system.
+
+Both RTL entry points default to the protocol stub. To run the optional
+EXU DPI-C model, use `just test-exu-dpi`. Run
+`just sv-backend-dpi` or `just sv-frontend-backend-dpi` for simulation RTL
+and static libraries in `out/exu-dpi`. The two optional cycle counts set
+the DIV and FDIV/SQRT delays. `just test-softfu` runs the standalone C++
+ISA vectors. `just test-exu-dpi-native` also checks every generated opcode
+through the C ABI using Python 3.10+ and the standard library, without
+elaborating RTL.
+
+Test artifacts are retained under `out/chiselsim`. Set `ANSER_KEEP_TEST_ARTIFACTS=0`
+to remove artifacts after successful tests; failed tests are always retained.
+CI uses this setting to bound disk usage. `ANSER_TEST_JOBS` controls the
+number of concurrent test workers (default 2; CI uses 1). Each Verilator build
+uses two compilation jobs. Full backend regressions take substantially longer
+than individual protocol suites.
+>>>>>>> 872c87a ([backend]: support simfu)
 
 ## LICENSE
 
-All source code in this repository is licensed under Mulan PSL v2.
+Project source code is licensed under Mulan PSL v2 unless otherwise marked.
+The bundled [SoftFloat sources](rtl-sim/ext/softfloat/LICENSE) retain their
+upstream BSD license.
 
 ```
 Copyright (c) 2026 ECOS Team <ecos-all@ict.ac.cn>
