@@ -36,13 +36,17 @@ object CsrField {
   }
 
   object Misa {
+    val A                   = 0
     val C                   = 2
+    val D                   = 3
+    val F                   = 5
     val I                   = 8
+    val M                   = 12
     val S                   = 18
     val U                   = 20
     val XlenShift           = 62
     val Xlen64              = 2
-    val SupportedExtensions = mask(C, I, S, U)
+    val SupportedExtensions = mask(A, C, D, F, I, M, S, U)
     val Default             = (BigInt(Xlen64) << XlenShift) | SupportedExtensions
   }
 

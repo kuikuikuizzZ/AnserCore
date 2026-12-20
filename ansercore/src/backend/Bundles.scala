@@ -1141,6 +1141,7 @@ object Bundles {
     val target            = UInt(params.pcWidth.W)
     val taken             = Bool()
     val targetAccessFault = Bool()
+    val targetPageFault   = Bool()
     val cause             = RedirectCause()
     val robIdx            = UInt(params.robIndexWidth.W)
   }

@@ -40,3 +40,8 @@ class XretTarget(val params: BundleParams) extends Bundle {
   val robIdx = UInt(params.robIndexWidth.W)
   val target = UInt(params.pcWidth.W)
 }
+
+/** A target fault belongs to the instruction after the jump, after its link write retires. */
+class FetchFaultTarget(params: BundleParams) extends XretTarget(params) {
+  val cause = UInt(6.W)
+}

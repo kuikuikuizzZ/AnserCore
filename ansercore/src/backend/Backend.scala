@@ -77,7 +77,11 @@ class Backend(
   // ---- internal backend modules ----
   val pcService = Module(new FrontendPcService(params))
   io.frontend.predQuery <> pcService.io.predQuery
-  val csr = Module(new Csr(params, csrParams))
+  val csr       = Module(new Csr(params, csrParams))
+  val fetchMode = Mux(csr.io.mmuContext.privilege === 3.U, 0.U(4.W), csr.io.mmuContext.satp(63, 60))
+  ctrlBlock.io.fetchMode := fetchMode
+  pcService.io.fetchMode := fetchMode
+  pcService.io.flush     := ctrlBlock.io.redirectOut
   val rob = Module(
     new Rob(
       params,
@@ -87,8 +91,10 @@ class Backend(
   )
 
   pcService.io.retire           := rob.io.pcQuery
+  pcService.io.debugRead        := 0.U.asTypeOf(pcService.io.debugRead)
   rob.io.pcResponse             := pcService.io.response
   rob.io.pcResponseIsSequential := pcService.io.responseIsSequential
+  rob.io.pcResponseFault        := pcService.io.responseFault
   pcService.io.xretTarget       := csr.io.xretTarget
   csr.io.xretTargetConsumed     := pcService.io.xretTargetConsumed
 
@@ -142,7 +148,8 @@ class Backend(
   val dataPath = Module(new DataPath(params))
   val bypass   = Module(new BypassNetwork(params))
   val exuBlock = Module(new ExuBlock(params, exuModel, externalControl = true))
-  val wbDp     = Module(new WbDataPath(params))
+  exuBlock.io.fetchMode := fetchMode
+  val wbDp = Module(new WbDataPath(params))
 
   val maintenance = Module(new AnsMaintenanceAdapter(params))
   maintenance.io.head       := rob.io.nonSpecHead
@@ -197,6 +204,7 @@ class Backend(
   rob.io.writeback                := wbDp.io.toRob
   ctrlBlock.io.branchRedirects(0) := wbDp.io.redirect
   wbDp.io.branchAccepted          := ctrlBlock.io.branchAccepted(0)
+  pcService.io.fetchFault         := wbDp.io.fetchFault
   wbDp.io.fromLsuCompletion       := io.mem.completion
 
   require(params.loadPipelineWidth == IssueParams.loadExus.size)
@@ -432,23 +440,31 @@ class Backend(
   io.debug.rob                 := rob.io.debug
   io.debug.robCommits          := rob.io.commits
   io.simProbe.foreach { probe =>
-    probe.intWrites    := wbDp.io.toIntRf
-    probe.rab          := rob.io.rabCommits
-    probe.rabPending   := rob.io.debug.rabPending
-    probe.retiredDests := rob.io.commits.info
+    probe.intWrites     := wbDp.io.toIntRf
+    probe.rab           := rob.io.rabCommits
+    probe.rabPending    := rob.io.debug.rabPending
+    probe.retiredDests  := rob.io.commits.info
       .zip(rob.io.commits.commitValid)
       .map { case (info, valid) => Mux(valid, info.realDestSize, 0.U) }
       .reduce(_ +& _)
-    probe.trap.valid   := rob.io.csr.trapRequest.fire
-    probe.trap.bits    := rob.io.csr.trapRequest.bits
-    probe.pendingPtr   := io.mem.commit.pendingPtr.toUInt
-    probe.redirect     := io.frontend.redirect
-    probe.fenceI       := io.frontend.fencei
+    probe.trap.valid    := rob.io.csr.trapRequest.fire
+    probe.trap.bits     := rob.io.csr.trapRequest.bits
+    probe.pendingPtr    := io.mem.commit.pendingPtr.toUInt
+    probe.retirePcValid := rob.io.commits.commitValid.asUInt.orR
+    probe.retirePc      := pcService.io.debugPc
+    probe.redirect      := io.frontend.redirect
+    probe.fenceI        := io.frontend.fencei
+    probe.mmuContext    := csr.io.mmuContext
   }
   val ftqCommit = Module(new ansercore.backend.rob.RobFtqCommit)
   ftqCommit.io.retired.valid   := rob.io.commits.commitValid.asUInt.orR
   val lastCommit = PriorityMux(rob.io.commits.commitValid.zip(rob.io.commits.info).reverse)
-  ftqCommit.io.retired.bits.ptr    := lastCommit.ftqPtr
+  if (enableSimProbe) {
+    pcService.io.debugRead.valid       := rob.io.commits.commitValid.asUInt.orR
+    pcService.io.debugRead.bits.ptr    := lastCommit.ftqPtr
+    pcService.io.debugRead.bits.offset := lastCommit.ftqOffset
+  }
+  ftqCommit.io.retired.bits.ptr := lastCommit.ftqPtr
   ftqCommit.io.retired.bits.offset := lastCommit.ftqOffset
   ftqCommit.io.defer               := rob.io.pcQuery.valid && rob.io.pcQuery.bits.successor
   ftqCommit.io.redirect            := ctrlBlock.io.frontendRedirect

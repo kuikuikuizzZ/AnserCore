@@ -35,4 +35,14 @@ object AnsAddress {
     require(virtualBits == 39 || virtualBits == 48)
     pc(63, virtualBits) =/= Fill(64 - virtualBits, pc(virtualBits - 1))
   }
+
+  /** Fetch mode is zero for M-mode/Bare, eight for Sv39, or nine for Sv48. */
+  def fetchFault(pc: UInt, mode: UInt): UInt = MuxLookup(mode, Mux(bareFault(pc), 1.U(6.W), 0.U(6.W)))(
+    Seq(8.U -> Mux(pageFault(pc, 39), 12.U(6.W), 0.U(6.W)), 9.U -> Mux(pageFault(pc, 48), 12.U(6.W), 0.U(6.W)))
+  )
+
+  def frontendPc(halfword: UInt, mode: UInt): UInt = {
+    require(halfword.getWidth == 47)
+    Cat(Fill(16, mode =/= 0.U && halfword(46)), halfword, 0.U(1.W))
+  }
 }

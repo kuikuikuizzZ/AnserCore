@@ -127,7 +127,7 @@ final case class RobWbShape(
 )
 object RobWbShape   {
   val integer                  = RobWbShape(false, false, false, false, false, false)
-  val branch                   = integer
+  val branch                   = integer.copy(flush = true)
   val floating                 = integer.copy(flags = true)
   val control                  = integer.copy(fault = true, flush = true)
   val load                     = integer.copy(fault = true, replay = true, mmio = true)
@@ -239,6 +239,7 @@ class RobIO(val params: BundleParams, val config: RobParams) extends Bundle {
   val pcQuery                = Output(Valid(new ansercore.backend.datapath.RetirePcQuery(params)))
   val pcResponse             = Input(Valid(UInt(params.pcWidth.W)))
   val pcResponseIsSequential = Input(Bool())
+  val pcResponseFault        = Input(UInt(6.W))
   val nonSpecBusy            = Input(Bool())
   val flushAccepted          = Input(Bool())
   val preciseBoundaryPending = Output(Bool())

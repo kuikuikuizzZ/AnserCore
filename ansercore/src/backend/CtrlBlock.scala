@@ -47,6 +47,7 @@ class CtrlBlockDebugIO(val params: BundleParams = BundleParams()) extends Bundle
 
 /** CtrlBlock top-level ports. */
 class CtrlBlockIO(val params: BundleParams = BundleParams()) extends Bundle {
+  val fetchMode                 = Input(UInt(4.W))
   private val robConfig         = RobParams.from(params)
   val robPreciseBoundaryPending = Input(Bool())
   val robFlushAccepted          = Output(Bool())
@@ -108,6 +109,7 @@ class CtrlBlock(val params: BundleParams = BundleParams()) extends Module {
 
   val config    = RobParams.from(params)
   val redirects = Module(new RobRedirect(params, config, 1))
+  redirects.io.fetchMode              := io.fetchMode
   redirects.io.rob                    := io.robFlush
   redirects.io.preciseBoundaryPending := io.robPreciseBoundaryPending
   redirects.io.branches               := io.branchRedirects

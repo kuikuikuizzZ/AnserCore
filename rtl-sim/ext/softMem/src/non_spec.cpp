@@ -3,6 +3,9 @@
 
 #include "softmem/model.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+
 namespace softmem {
 void Model::external_write(uint64_t address, unsigned bytes) {
   if (!reservation_state || !bytes)
@@ -18,6 +21,7 @@ void Model::external_write(uint64_t address, unsigned bytes) {
 void Model::execute_atomic(Entry &e) {
   const Op OP = e.op();
   const unsigned BYTES = width(OP);
+  const bool TRACE = std::getenv("SOFTMEM_TRACE_ATOMIC") != nullptr;
   if (is_sc(OP)) {
     const bool MATCH = reservation_state &&
                        reservation_state->address == e.address &&
@@ -28,6 +32,13 @@ void Model::execute_atomic(Entry &e) {
     if (MATCH)
       ram_state.write(e.address, *e.data, BYTES);
     e.value = MATCH ? 0 : 1;
+    if (TRACE)
+      std::fprintf(stderr,
+                   "SoftMem atomic op=%u va=0x%016llx pa=0x%016llx sc=%s\n",
+                   static_cast<unsigned>(OP),
+                   static_cast<unsigned long long>(e.virtual_address),
+                   static_cast<unsigned long long>(e.address),
+                   MATCH ? "success" : "fail");
     return;
   }
   if (e.fault != Fault::NONE)
@@ -38,6 +49,15 @@ void Model::execute_atomic(Entry &e) {
     reservation_state = Reservation{e.address, BYTES};
   } else {
     const uint64_t AFTER = amo_value(OP, BEFORE, *e.data);
+    if (TRACE)
+      std::fprintf(stderr,
+                   "SoftMem atomic op=%u va=0x%016llx pa=0x%016llx "
+                   "before=0x%016llx after=0x%016llx\n",
+                   static_cast<unsigned>(OP),
+                   static_cast<unsigned long long>(e.virtual_address),
+                   static_cast<unsigned long long>(e.address),
+                   static_cast<unsigned long long>(BEFORE),
+                   static_cast<unsigned long long>(AFTER));
     external_write(e.address, BYTES);
     ram_state.write(e.address, AFTER, BYTES);
   }
@@ -79,7 +99,9 @@ void Model::non_spec(unsigned head) {
   }
   e.side_effect = true;
   if (STORE) {
-    out_state.completions[0] = Completion{e.id(), 0, e.fault, e.address, true};
+    out_state.completions[0] = Completion{
+        e.id(), 0, e.fault,
+        e.fault == Fault::NONE ? e.address : e.virtual_address, true};
     out_state.completions[1] = Completion{e.id(), 1, Fault::NONE, 0, true};
     e.terminal = true;
   } else {

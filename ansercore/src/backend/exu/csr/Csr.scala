@@ -51,6 +51,7 @@ class Csr(val params: BundleParams = BundleParams(), val config: CsrParams = Csr
     // Raw stored-state view for debug and consumers such as dynamic rounding mode selection.
     // This is not necessarily the software read view, which can include fixed or derived bits.
     val state   = Output(new CsrState)
+    val mmuContext = Output(new CsrMmuContext)
   })
 
   // Split instruction semantics, address bindings/storage, access checks, and interrupt qualification.
@@ -83,6 +84,7 @@ class Csr(val params: BundleParams = BundleParams(), val config: CsrParams = Csr
   io.interrupt      := filter.io.candidate
   io.wfiWake        := filter.io.wake
   io.state          := s
+  io.mmuContext     := regs.io.mmuContext
 
   // Register owners handle these local updates independently of exec/trap acceptance. Field-level
   // enables support independent inputs at this module boundary. In the integrated backend,

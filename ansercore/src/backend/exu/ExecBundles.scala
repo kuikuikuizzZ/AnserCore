@@ -166,6 +166,7 @@ class ExecResult(val params: BundleParams, val kind: String) extends Bundle {
   val branchTarget                  = Option.when(kind == "bju")(UInt(params.pcWidth.W))
   val branchTaken                   = Option.when(kind == "bju")(Bool())
   val branchAccessFault             = Option.when(kind == "bju")(Bool())
+  val branchPageFault               = Option.when(kind == "bju")(Bool())
   val branchRedirect                = Option.when(kind == "bju")(Bool())
   val anchorPtr                     = Option.when(kind == "bju")(new FTQPtr)
   val anchorOffset                  = Option.when(kind == "bju")(UInt(params.ftqOffsetWidth.W))
@@ -188,6 +189,7 @@ class ExecResult(val params: BundleParams, val kind: String) extends Bundle {
     branchRedirect.foreach(_ := in.redirect.valid)
     branchTaken.foreach(_ := in.redirect.bits.taken)
     branchAccessFault.foreach(_ := in.redirect.bits.targetAccessFault)
+    branchPageFault.foreach(_ := in.redirect.bits.targetPageFault)
     anchorPtr.foreach(_ := in.ftqPtr); anchorOffset.foreach(_ := in.ftqOffset)
     exception.foreach(_ := in.exceptionBits); flush.foreach(_ := in.commitSelfFlush)
     exception.foreach(_ => data(0) := Mux(in.exceptionBits.orR, in.trapValue, in.data(0)))
@@ -205,6 +207,7 @@ class ExecResult(val params: BundleParams, val kind: String) extends Bundle {
     branchRedirect.foreach(out.redirect.valid := _)
     branchTaken.foreach(out.redirect.bits.taken := _)
     branchAccessFault.foreach(out.redirect.bits.targetAccessFault := _)
+    branchPageFault.foreach(out.redirect.bits.targetPageFault := _)
     anchorPtr.foreach(out.ftqPtr := _); anchorOffset.foreach(out.ftqOffset := _)
     out
   }

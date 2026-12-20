@@ -31,6 +31,7 @@ class CsrRegisters(params: BundleParams = BundleParams(), config: CsrParams = Cs
     val time           = Input(UInt(64.W))
     val hartId         = Input(UInt(64.W))
     val state          = Output(new CsrState)
+    val mmuContext     = Output(new CsrMmuContext)
     val eventState     = Output(new CsrEventState)
     val trapState      = Output(new CsrTrapState)
     val permitState    = Output(new CsrPermitState)
@@ -52,6 +53,23 @@ class CsrRegisters(params: BundleParams = BundleParams(), config: CsrParams = Cs
     d.address -> m
   }.toMap
   def raw(a: Int): UInt                                             = modules(a).io.raw
+  def pmpConfigByte(index: Int): UInt = {
+    require(index >= 0 && index < 16)
+    if (index < 8) raw(pmpcfg0)(index * 8 + 7, index * 8)
+    else raw(pmpcfg2)((index - 8) * 8 + 7, (index - 8) * 8)
+  }
+  def pmpAddressLocked(index: Int): Bool = {
+    val ownLocked = pmpConfigByte(index)(7)
+    if (index == 15) ownLocked
+    else {
+      val next = pmpConfigByte(index + 1)
+      ownLocked || (next(7) && next(4, 3) === 1.U)
+    }
+  }
+  def pmpConfigWriteMask(base: Int): UInt = Cat((7 to 0 by -1).map { slot =>
+    val config = pmpConfigByte(base + slot)
+    Mux(config(7), 0.U(8.W), "h9f".U(8.W))
+  })
   val status                                                        = modules(mstatus).io.value
   modules(mstatus).asInstanceOf[CsrMstatus].dirty := io.dirtyFs || io.fflags.valid ||
     (io.write.valid && Seq(fcsr, fflags, frm).map(a => io.write.bits.addr === a.U).reduce(_ || _))
@@ -87,14 +105,19 @@ class CsrRegisters(params: BundleParams = BundleParams(), config: CsrParams = Cs
   }
   val ownerBindings                                                 = CsrCatalog.owners.map { d =>
     val read = ownerRead(d.address)
-    val mask =
-      if (d.address == mip)
+    val mask = d.address match {
+      case `mip` =>
         Mux(
           modules(menvcfg).io.value(CsrLayouts.STCE).asBool,
           (d.writableMask & ~Interrupt.STIP.mask).U(64.W),
           d.writableMask.U(64.W),
         )
-      else d.writableMask.U(64.W)
+      case `pmpcfg0` => pmpConfigWriteMask(0)
+      case `pmpcfg2` => pmpConfigWriteMask(8)
+      case a if a >= pmpaddr0 && a < pmpaddr0 + 16 =>
+        Mux(pmpAddressLocked(a - pmpaddr0), 0.U(64.W), d.writableMask.U(64.W))
+      case _ => d.writableMask.U(64.W)
+    }
     CsrBinding(
       d,
       read,
@@ -144,6 +167,12 @@ class CsrRegisters(params: BundleParams = BundleParams(), config: CsrParams = Cs
   } {
     sink := raw(CsrCatalog.owners.find(_.name == name).get.address)
   }
+  io.mmuContext.satp       := raw(satp)
+  io.mmuContext.privilege  := io.privilege
+  io.mmuContext.mstatus    := raw(mstatus)
+  io.mmuContext.pmpConfig(0) := raw(pmpcfg0)
+  io.mmuContext.pmpConfig(1) := raw(pmpcfg2)
+  for (i <- 0 until 16) io.mmuContext.pmpAddress(i) := raw(pmpaddr0 + i)
   io.eventState.status                := status
   io.eventState.privilege             := io.privilege
   io.eventState.mepc                  := raw(mepc)

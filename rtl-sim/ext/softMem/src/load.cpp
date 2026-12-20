@@ -76,7 +76,7 @@ void Model::result(Entry &e, unsigned lane) {
           "duplicate result or conflicting C3 slot", e.id());
   const bool WRITE =
       e.fault == Fault::NONE && !e.replay && !is_prefetch(e.op());
-  const auto VALUE = e.fault != Fault::NONE ? e.address
+  const auto VALUE = e.fault != Fault::NONE ? e.virtual_address
                      : e.replay             ? 0
                                             : e.value;
   out.result = Result{e.id(),
