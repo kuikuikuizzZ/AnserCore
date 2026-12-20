@@ -74,15 +74,34 @@ void Model::address(Entry &e, const Request &r) {
   e.addressed = true;
   e.lane = r.lane;
   e.earliest = cycle_state + cfg_state.load_latency - 1;
-  e.address = effective_address(OP, r.operand, r.displacement);
+  e.virtual_address = effective_address(OP, r.operand, r.displacement);
+  e.address = e.virtual_address;
   if (is_prefetch(OP)) {
     e.validated = true;
     return;
   }
 
   const unsigned BYTES = width(OP);
+  const AccessType ACCESS = is_atomic(OP)
+                                ? (is_lr(OP) ? AccessType::LOAD
+                                             : is_sc(OP) ? AccessType::STORE
+                                                         : AccessType::ATOMIC)
+                                : (is_load(OP) ? AccessType::LOAD : AccessType::STORE);
+  if (cfg_state.translate) {
+    const auto TRANSLATED = cfg_state.translate(e.virtual_address, BYTES, ACCESS);
+    if (TRANSLATED.page_fault)
+      e.fault = ACCESS == AccessType::STORE || ACCESS == AccessType::ATOMIC
+                    ? Fault::STORE_PAGE
+                    : Fault::LOAD_PAGE;
+    else if (TRANSLATED.access_fault)
+      e.fault = access_fault(OP);
+    else
+      e.address = TRANSLATED.physical_address;
+  }
   const uint64_t BASE = is_cbo(OP) ? e.address & ~63ULL : e.address;
-  if (!is_cbo(OP) && (BASE & (BYTES - 1))) {
+  if (e.fault != Fault::NONE) {
+    e.validated = true;
+  } else if (!is_cbo(OP) && (BASE & (BYTES - 1))) {
     e.fault = access_fault(OP, true);
   } else if (!ram_state.contains(BASE, BYTES)) {
     if (!is_atomic(OP) && !is_cbo(OP) && device_state &&
@@ -92,7 +111,7 @@ void Model::address(Entry &e, const Request &r) {
       e.fault = access_fault(OP);
   }
   if (cfg_state.fault && e.fault == Fault::NONE && !e.mmio)
-    e.fault = cfg_state.fault(OP, e.address);
+    e.fault = cfg_state.fault(OP, e.virtual_address);
 }
 
 void Model::store_completions() {
@@ -108,8 +127,9 @@ void Model::store_completions() {
     if (port == out_state.completions.size())
       return;
     if (!e.address_sent) {
-      out_state.completions[port++] =
-          Completion{e.id(), 0, e.fault, e.address, false};
+        out_state.completions[port++] = Completion{
+            e.id(), 0, e.fault,
+            e.fault == Fault::NONE ? e.address : e.virtual_address, false};
       e.address_sent = true;
       if (e.fault != Fault::NONE || is_cbo(e.op())) {
         e.terminal = true;

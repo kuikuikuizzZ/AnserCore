@@ -291,11 +291,13 @@ class Rob(
     pendingContext.elements.get(name).foreach(data := _)
   }
   boundary.io.capture.bits.pc               := resolvedPc
+  boundary.io.capture.bits.fault            := pendingContext.fault || io.pcResponseFault.orR
+  boundary.io.capture.bits.cause            := Mux(pendingContext.fault, pendingContext.cause, io.pcResponseFault)
   boundary.io.capture.bits.resumeSequential := io.pcResponseIsSequential
   boundary.io.capture.bits.trapValue        := Mux(
-    pendingContext.tvalIsPcRelative,
-    resolvedPc + pendingContext.trapValue,
-    pendingContext.trapValue,
+    !pendingContext.fault && io.pcResponseFault.orR,
+    resolvedPc,
+    Mux(pendingContext.tvalIsPcRelative, resolvedPc + pendingContext.trapValue, pendingContext.trapValue),
   )
   boundary.io.interrupt                     := io.csr.interrupt
   io.csr.trapRequest                        <> boundary.io.trapRequest

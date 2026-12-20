@@ -35,6 +35,7 @@ object CsrAddress {
   val stval      = 0x143
   val sip        = 0x144
   val stimecmp   = 0x14d
+  val satp       = 0x180
 
   // Machine-level CSRs (Privileged ISA, Machine chapter).
   val mstatus       = 0x300
@@ -51,6 +52,9 @@ object CsrAddress {
   val mcause        = 0x342
   val mtval         = 0x343
   val mip           = 0x344
+  val pmpcfg0       = 0x3a0
+  val pmpcfg2       = 0x3a2
+  val pmpaddr0      = 0x3b0
 
   // Machine counter storage and its lower-privilege read-only views.
   val mcycle   = 0xb00
@@ -167,6 +171,11 @@ object CsrLayouts {
     CsrFieldDef("MODE", 1, 0, WARL, "0=Direct, 1=Vectored; other writes map to zero", legalValues = Seq(0, 1)),
     CsrFieldDef("BASE", 63, 2, WARL, "Four-byte-aligned trap vector base"),
   )
+  val satp = Seq(
+    CsrFieldDef("PPN", 43, 0, WARL, "Physical page number of the root page table"),
+    CsrFieldDef("ASID", 59, 44, WARL, "Address-space identifier"),
+    CsrFieldDef("MODE", 63, 60, WARL, "0=Bare, 8=Sv39, 9=Sv48", legalValues = Seq(0, 8, 9)),
+  )
   val cause = Seq(
     CsrFieldDef(
       "CODE",
@@ -179,6 +188,23 @@ object CsrLayouts {
   )
   def word(description: String, reset: BigInt = 0, access: CsrAccess = RW, stored: Boolean = true): Seq[CsrFieldDef] =
     Seq(CsrFieldDef("VALUE", 63, 0, access, description, reset = reset, stored = stored))
+  def pmpConfig(base: Int): Seq[CsrFieldDef] =
+    (0 until 8).flatMap { slot =>
+      val index = base + slot
+      val low   = slot * 8
+      Seq(
+        CsrFieldDef(
+          s"PMP${index}_RWX",
+          low + 2,
+          low,
+          WARL,
+          s"PMP entry $index read, write and execute permissions",
+          legalValues = Seq(0, 1, 3, 5, 7),
+        ),
+        CsrFieldDef(s"PMP${index}_A", low + 4, low + 3, WARL, s"PMP entry $index address-matching mode"),
+        CsrFieldDef(s"PMP${index}_L", low + 7, low + 7, WARL, s"PMP entry $index lock bit"),
+      )
+    }
   val delegation = Seq(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 15).map(i =>
     CsrFieldDef(s"CAUSE_$i", i, i, WARL, s"Delegate exception cause $i to supervisor mode")
   )
@@ -214,6 +240,7 @@ object CsrCatalog {
     Mip,
     Mcycle,
     Minstret,
+    d("satp", CsrAddress.satp, CsrLayouts.satp, true, "satp"),
     d(
       "misa",
       misa,
@@ -302,6 +329,11 @@ object CsrCatalog {
       false,
       "_hart_id_mhartid_register",
     ),
+  ) ++ Seq(
+    d("pmpcfg0", pmpcfg0, pmpConfig(0), true, "pmp"),
+    d("pmpcfg2", pmpcfg2, pmpConfig(8), true, "pmp"),
+  ) ++ (0 until 16).map(i =>
+    d(s"pmpaddr$i", pmpaddr0 + i, Seq(CsrFieldDef("ADDR", 53, 0, WARL, s"PMP entry $i address")), true, "pmp")
   )
   val aliases: Seq[CsrDefinition]                                                     = Seq(
     alias(

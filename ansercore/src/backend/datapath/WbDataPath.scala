@@ -36,6 +36,7 @@ class WbDataPathIO(val params: BundleParams = BundleParams()) extends Bundle {
     Vec(IssueParams.lsuCompletionWidth, Flipped(Valid(new RobWriteback(params, RobWbShape.store))))
   val branchAccepted    = Input(Bool())
   val redirect          = Output(Valid(new BranchRedirect(params)))
+  val fetchFault        = Output(Valid(new FetchFaultTarget(params)))
 
   val toIntRf = Vec(IssueParams.nIntWb, Output(new RegisterWriteBundle(params.physicalRegWidth, params.xlen)))
   val toFpRf  = Vec(IssueParams.nFpWb, Output(new RegisterWriteBundle(params.physicalRegWidth, params.xlen)))
@@ -47,8 +48,9 @@ class WbDataPathIO(val params: BundleParams = BundleParams()) extends Bundle {
 class WbDataPath(val params: BundleParams = BundleParams()) extends Module {
   val io = IO(new WbDataPathIO(params))
 
-  io.toRob    := 0.U.asTypeOf(io.toRob)
-  io.redirect := 0.U.asTypeOf(io.redirect)
+  io.toRob      := 0.U.asTypeOf(io.toRob)
+  io.redirect   := 0.U.asTypeOf(io.redirect)
+  io.fetchFault := 0.U.asTypeOf(io.fetchFault)
 
   private val wbTopology = RobWbTopology.backend
   private val nExu       = IssueParams.nExu
@@ -154,7 +156,7 @@ class WbDataPath(val params: BundleParams = BundleParams()) extends Module {
     wb.replayInst    := out.replayInst
     // Existing scalar EXUs report terminal faults. Expanded producers must supply their own contract.
     wb.faultFinal    := out.exceptionBits.orR || out.replayInst
-    wb.flushPipe     := out.commitSelfFlush
+    wb.flushPipe     := out.commitSelfFlush || out.redirect.bits.targetAccessFault || out.redirect.bits.targetPageFault
     wb.writeFflags   := out.writeFpFlags
     wb.fflags        := out.fpFlags
     wb
@@ -186,17 +188,22 @@ class WbDataPath(val params: BundleParams = BundleParams()) extends Module {
       when(fpEn(e))(assert(fpGrant(e), s"exu $e lost fp write port $nFpWb"))
     }
 
-    val accepted = valid(e) && io.fromExuReady(e)
+    val accepted    = valid(e) && io.fromExuReady(e)
+    val targetFault = out.redirect.bits.targetAccessFault || out.redirect.bits.targetPageFault
     if (!IssueParams.exuByIndex(e).isLoad && !IssueParams.exuByIndex(e).isStore) {
       val rob = io.toRob(wbTopology.index(RobWbTopology.exu(e)))
       rob.valid := accepted && (if (IssueParams.exuByIndex(e).hasRedirect)
-                                  !out.redirect.valid || io.branchAccepted
+                                  !out.redirect.valid || targetFault || io.branchAccepted
                                 else true.B)
       rob.bits.fromFull(makeRobWriteback(out))
     }
     if (IssueParams.exuByIndex(e).hasRedirect) {
-      io.redirect.valid := accepted && out.redirect.valid
-      io.redirect.bits  := makeRedirect(out)
+      io.redirect.valid         := accepted && out.redirect.valid && !targetFault
+      io.redirect.bits          := makeRedirect(out)
+      io.fetchFault.valid       := accepted && targetFault
+      io.fetchFault.bits.robIdx := out.robIdx
+      io.fetchFault.bits.target := out.resolvedNextPc.bits
+      io.fetchFault.bits.cause  := Mux(out.redirect.bits.targetPageFault, 12.U, 1.U)
     }
 
   }

@@ -12,6 +12,7 @@ import ansercore.BackendFetchAction
 /** One registered control broadcast, shared by all backend consumers and the frontend. */
 class RobRedirect(val params: BundleParams, val config: RobParams, val branchPorts: Int) extends Module {
   val io                 = IO(new Bundle {
+    val fetchMode              = Input(UInt(4.W))
     val preciseBoundaryPending = Input(Bool())
     val robAccepted            = Output(Bool())
     val branchAccepted         = Output(Vec(branchPorts, Bool()))
@@ -78,8 +79,8 @@ class RobRedirect(val params: BundleParams, val config: RobParams, val branchPor
     assert(selected.bits.ftqValid, "frontend redirect requires a live FTQ position")
     assert(selected.bits.fetchAction =/= BackendFetchAction.waitForResume, "frontend waitForResume is not implemented")
     assert(
-      !selected.bits.target(63, ansercore.backend.BackendParameters.pcWidth + 1).orR && !selected.bits.target(0),
-      "frontend cannot represent this complete Bare redirect target",
+      ansercore.utils.AnsAddress.fetchFault(selected.bits.target, io.fetchMode) === 0.U && !selected.bits.target(0),
+      p"frontend cannot represent redirect target: target=0x${Hexadecimal(selected.bits.target)} mode=${io.fetchMode} rob=${selected.bits.robIdx}",
     )
   }
   broadcast.valid := selected.valid

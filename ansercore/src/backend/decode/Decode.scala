@@ -1042,8 +1042,9 @@ class RvcExpander extends Module {
 
   def se6to12(x: UInt): UInt = Cat(Fill(6, x(5)), x) // Sign-extend six bits to twelve bits.
 
-  val imm6I  = Cat(Fill(6, c(12)), c(12, 7)) // Six-bit signed immediate for C.ADDI, C.LI and related instructions.
-  val shamt6 = c(12, 7)
+  val imm6I =
+    Cat(Fill(6, c(12)), c(12), c(6, 2)) // Sign-extended CI immediate for C.ADDI, C.LI and related instructions.
+  val shamt6 = Cat(c(12), c(6, 2))
 
   def matches16(value: Int, mask: Int): Bool = (c & mask.U(16.W)) === value.U(16.W)
 
@@ -1117,15 +1118,50 @@ class RvcExpander extends Module {
     val miscAlu  = MuxCase(
       0.U(32.W),
       Seq(
-        (c(11, 10) === "b00".U)                                     -> iType(0x13, 1, rd, rd, Cat(0.U(6.W), shamt6)),
-        (c(11, 10) === "b01".U)                                     -> iType(0x13, 5, rd, rd, Cat(0.U(6.W), shamt6)),
-        (c(11, 10) === "b10".U)                                     -> iType(0x13, 7, rdPrime, rdPrime, se6to12(c(12, 7))),
-        (c(11, 10) === "b11".U && c(12) === 0.U && sub === "b00".U) -> rType(0x33, 0x20, rs1Prime, rdPrime, 0, rdPrime),
-        (c(11, 10) === "b11".U && c(12) === 0.U && sub === "b01".U) -> rType(0x33, 0x00, rs1Prime, rdPrime, 4, rdPrime),
-        (c(11, 10) === "b11".U && c(12) === 0.U && sub === "b10".U) -> rType(0x33, 0x00, rs1Prime, rdPrime, 6, rdPrime),
-        (c(11, 10) === "b11".U && c(12) === 0.U && sub === "b11".U) -> rType(0x33, 0x00, rs1Prime, rdPrime, 7, rdPrime),
-        (c(11, 10) === "b11".U && c(12) === 1.U && sub === "b00".U) -> rType(0x3b, 0x20, rs1Prime, rdPrime, 0, rdPrime),
-        (c(11, 10) === "b11".U && c(12) === 1.U && sub === "b01".U) -> rType(0x3b, 0x00, rs1Prime, rdPrime, 0, rdPrime),
+        (c(11, 10) === "b00".U)                                     -> iType(0x13, 5, rs1Prime, rs1Prime, Cat(0.U(6.W), shamt6)),
+        (c(11, 10) === "b01".U)                                     -> iType(0x13, 5, rs1Prime, rs1Prime, Cat("b010000".U(6.W), shamt6)),
+        (c(11, 10) === "b10".U)                                     -> iType(0x13, 7, rs1Prime, rs1Prime, imm6I),
+        (c(11, 10) === "b11".U && c(12) === 0.U && sub === "b00".U) -> rType(
+          0x33,
+          0x20,
+          rdPrime,
+          rs1Prime,
+          0,
+          rs1Prime,
+        ),
+        (c(11, 10) === "b11".U && c(12) === 0.U && sub === "b01".U) -> rType(
+          0x33,
+          0x00,
+          rdPrime,
+          rs1Prime,
+          4,
+          rs1Prime,
+        ),
+        (c(11, 10) === "b11".U && c(12) === 0.U && sub === "b10".U) -> rType(
+          0x33,
+          0x00,
+          rdPrime,
+          rs1Prime,
+          6,
+          rs1Prime,
+        ),
+        (c(11, 10) === "b11".U && c(12) === 0.U && sub === "b11".U) -> rType(
+          0x33,
+          0x00,
+          rdPrime,
+          rs1Prime,
+          7,
+          rs1Prime,
+        ),
+        (c(11, 10) === "b11".U && c(12) === 1.U && sub === "b00".U) -> rType(
+          0x3b,
+          0x20,
+          rdPrime,
+          rs1Prime,
+          0,
+          rs1Prime,
+        ),
+        (c(11, 10) === "b11".U && c(12) === 1.U && sub === "b01".U) -> rType(0x3b, 0x00, rdPrime, rs1Prime, 0, rs1Prime),
       ),
     )
     val addi16sp = iType(0x13, 0, 2.U(5.W), 2.U(5.W), Cat(Fill(2, c(12)), c(12), c(4, 3), c(5), c(2), c(6), 0.U(4.W)))

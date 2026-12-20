@@ -86,6 +86,15 @@ class SupervisorCsrState extends Bundle {
   val stimecmp   = UInt(64.W)
 }
 
+/** Translation state shared by backend fetch-address checks and the functional MMU model. */
+class CsrMmuContext extends Bundle {
+  val satp       = UInt(64.W)
+  val privilege  = UInt(2.W)
+  val mstatus    = UInt(64.W)
+  val pmpConfig  = Vec(2, UInt(64.W))
+  val pmpAddress = Vec(16, UInt(64.W))
+}
+
 /** Unprivileged floating-point CSRs; fflags and frm are views into fcsr. */
 class UnprivilegedCsrState extends Bundle {
   val fcsr = UInt(8.W)

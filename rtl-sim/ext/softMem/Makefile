@@ -11,7 +11,7 @@ FLAGS := -std=c++20 -Wall -Wextra -Werror -Iinclude -Iadapters -Itests -Itests/s
 CORE := $(patsubst %.cpp,$(OUT)/%.o,$(wildcard src/*.cpp))
 LIB := $(OUT)/libsoftmem.a
 ADAPTERS := $(OUT)/adapters/standalone_memory.o $(OUT)/tests/support/test_device.o
-TESTS := isa/isa lsq/lsq protocol/protocol lsq/random
+TESTS := isa/isa lsq/lsq protocol/protocol lsq/random mmu/mmu
 TESTBIN := $(addprefix $(OUT)/tests/,$(TESTS))
 .PHONY: model test test-isa test-lsq test-protocol test-random sanitize
 
@@ -27,7 +27,7 @@ $(TESTBIN): %: %.o $(ADAPTERS) $(LIB)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 -include $(CORE:.o=.d) $(ADAPTERS:.o=.d) $(addsuffix .d,$(TESTBIN))
-test: test-isa test-lsq test-protocol test-random
+test: test-isa test-lsq test-protocol test-random test-mmu
 test-isa: $(OUT)/tests/isa/isa
 	$<
 test-lsq: $(OUT)/tests/lsq/lsq
@@ -36,6 +36,8 @@ test-protocol: $(OUT)/tests/protocol/protocol
 	$<
 test-random: $(OUT)/tests/lsq/random
 	$< $(SEED)
+test-mmu: $(OUT)/tests/mmu/mmu
+	$<
 sanitize:
 	$(MAKE) test OUT=$(OUT)/san CXXFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-pie -no-pie"
 

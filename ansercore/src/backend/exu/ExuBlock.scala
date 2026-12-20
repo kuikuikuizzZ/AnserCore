@@ -38,10 +38,11 @@ class ExuDelayPipe(val depth: Int, gen: ExecRequest, val params: BundleParams = 
 }
 
 class ExuBlockStubIO(val params: BundleParams = BundleParams()) extends Bundle {
-  val flush = Input(Valid(new RenameRedirect(params)))
-  val in    =
+  val fetchMode = Input(UInt(4.W))
+  val flush     = Input(Valid(new RenameRedirect(params)))
+  val in        =
     MixedVec(ExecKind.ports.map(k => Flipped(Decoupled(new ExecRequest(params, k)))))
-  val out   = MixedVec(ExecResult.ports.map(k => Valid(new ExecResult(params, k))))
+  val out       = MixedVec(ExecResult.ports.map(k => Valid(new ExecResult(params, k))))
 
   /** WbDataPath acceptance; uncertain results hold while outReady is low. */
   val outReady = Vec(IssueParams.nExu, Input(Bool()))
@@ -88,14 +89,15 @@ class ExuBlock(
     out.lqIdx           := uop.lqIdx
     out.sqIdx           := uop.sqIdx
     if (req.kind == ExecKind.bju) {
-      val actual      = Mux(value.taken, value.target, uop.pc + uop.nextPcOffset)
-      val accessFault = ansercore.utils.AnsAddress.bareFault(actual)
+      val actual = Mux(value.taken, value.target, uop.pc + uop.nextPcOffset)
+      val fault  = ansercore.utils.AnsAddress.fetchFault(actual, io.fetchMode)
       out.resolvedNextPc.valid            := true.B
       out.resolvedNextPc.bits             := actual
       out.redirect.valid                  := !uop.predictValid || value.taken =/= uop.predictTaken ||
-        actual =/= uop.predictTarget || accessFault
+        actual =/= uop.predictTarget || fault.orR
       out.redirect.bits.taken             := value.taken
-      out.redirect.bits.targetAccessFault := accessFault
+      out.redirect.bits.targetAccessFault := fault === 1.U
+      out.redirect.bits.targetPageFault   := fault === 12.U
       out.redirect.bits.target            := actual
     }
     out

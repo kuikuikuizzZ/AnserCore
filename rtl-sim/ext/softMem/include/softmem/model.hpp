@@ -4,6 +4,7 @@
 #pragma once
 #include "softmem/isa.hpp"
 #include "softmem/memory.hpp"
+#include "softmem/mmu.hpp"
 
 #include <array>
 #include <functional>
@@ -145,6 +146,7 @@ struct Config {
   bool speculate = true;
   unsigned load_latency = 1;
   unsigned device_latency = 1;
+  std::function<Translation(uint64_t, unsigned, AccessType)> translate;
   // Optional deterministic test hooks. Feedback is sent at T+1 or T+2.
   std::function<Attempt(uint64_t, const Request &)> attempt;
   std::function<bool(uint64_t, Port, unsigned)> stall;
@@ -172,6 +174,7 @@ private:
     uint64_t sequence;
     bool addressed = false;
     uint64_t address = 0;
+    uint64_t virtual_address = 0;
     std::optional<uint64_t> data;
     bool mmio = false;
     Fault fault = Fault::NONE;

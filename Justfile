@@ -165,7 +165,13 @@ build-am-sim:
     make -C rtl-sim/sim JOBS={{ TEST_JOBS }} build-am-sim
 
 test-am image:
-    out/sim/am-sim --image="{{ image }}" --am-ebreak
+    out/sim/am-sim --profile=am --image="{{ image }}" --am-ebreak
+
+build-linux-sim:
+    make -C rtl-sim/sim JOBS={{ TEST_JOBS }} build-linux-sim
+
+test-linux image max_cycles="100000000":
+    out/sim/am-sim --profile=linux --image="{{ image }}" --max-cycles={{ max_cycles }}
 
 # Optional instruction refill timing through the existing DRAMsim3 service.
 test-softmem-dram dram_src=(INSTALL_DIR / "repo/DRAMsim3"):
