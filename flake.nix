@@ -189,8 +189,14 @@
                 name = "clang-tidy-check";
                 language = "system";
                 files = "^rtl-sim/.*[.](cpp|hpp)$";
-                excludes = ["^rtl-sim/platform/verilator/verilator[.]cpp$"]; # Needs generated VTop.h.
-                entry = ''sh -c 'exec ${pkgs.clang-tools}/bin/clang-tidy --quiet "$@" -- -std=c++20 -Irtl-sim -Irtl-sim/ext/softfu/include -isystem rtl-sim/ext/softfloat' --'';
+                # These adapters require generated RTL/DPI headers. Check them
+                # with their simulator compilation flags after elaboration.
+                excludes = [
+                  "^rtl-sim/platform/verilator/verilator[.]cpp$"
+                  "^rtl-sim/ext/softMem/(dpi/|tests/dpi/|tests/support/simulation[.]hpp)"
+                  "^rtl-sim/sim/(backend_main[.]cpp|frontend_backend_main[.]cpp|common/icache_memory_bridge[.](cpp|hpp)|am/am_main[.]cpp)"
+                ];
+                entry = ''sh -c 'exec ${pkgs.clang-tools}/bin/clang-tidy --quiet "$@" -- -std=c++20 -Irtl-sim -Irtl-sim/ext/softfu/include -Irtl-sim/ext/softMem/include -Irtl-sim/ext/softMem/adapters -Irtl-sim/ext/softMem/tests -Irtl-sim/ext/softMem/tests/support -Irtl-sim/sim/common -Irtl-sim/sim/am -isystem rtl-sim/ext/softfloat' --'';
               };
 
               # prek runs `uv python find --python-preference managed` for pygrep hooks; provide uv, python3, and UV_LIBC=gnu

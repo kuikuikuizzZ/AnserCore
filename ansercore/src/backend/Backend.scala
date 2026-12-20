@@ -45,22 +45,24 @@ class BackendDebugIO(override val params: BundleParams = BundleParams()) extends
 }
 
 /** Backend frontend and LSU protocol ports; external harnesses supply test stubs. */
-class BackendIO(val params: BundleParams = BundleParams()) extends Bundle {
+class BackendIO(val params: BundleParams = BundleParams(), enableSimProbe: Boolean = false) extends Bundle {
   val frontend    = new ansercore.BackendFrontendIO
   val stallReason = Output(new RenameStallReason)
 
   val platform = Input(new CsrPlatformIO)
   val mem      = new BackendMemIO(params)
   val debug    = Output(new BackendDebugIO(params))
+  val simProbe = Option.when(enableSimProbe)(Output(new BackendSimProbe(params)))
 }
 
 class Backend(
-  val params:    BundleParams = BundleParams(),
-  val csrParams: CsrParams    = CsrParams(),
-  val exuModel:  ExuModel     = ExuModel.Stub,
+  val params:         BundleParams = BundleParams(),
+  val csrParams:      CsrParams    = CsrParams(),
+  val exuModel:       ExuModel     = ExuModel.Stub,
+  val enableSimProbe: Boolean      = false,
 ) extends Module {
   require(params.renameWidth == BackendParameters.decodeWidth && params.pcWidth == 64 && params.instructionWidth == 32)
-  val io = IO(new BackendIO(params))
+  val io = IO(new BackendIO(params, enableSimProbe))
 
   val ctrlBlock = Module(new CtrlBlock(params))
 
@@ -429,8 +431,22 @@ class Backend(
   io.debug.redirectIsInterrupt := ctrlBlock.io.redirectIsInterrupt
   io.debug.rob                 := rob.io.debug
   io.debug.robCommits          := rob.io.commits
+  io.simProbe.foreach { probe =>
+    probe.intWrites    := wbDp.io.toIntRf
+    probe.rab          := rob.io.rabCommits
+    probe.rabPending   := rob.io.debug.rabPending
+    probe.retiredDests := rob.io.commits.info
+      .zip(rob.io.commits.commitValid)
+      .map { case (info, valid) => Mux(valid, info.realDestSize, 0.U) }
+      .reduce(_ +& _)
+    probe.trap.valid   := rob.io.csr.trapRequest.fire
+    probe.trap.bits    := rob.io.csr.trapRequest.bits
+    probe.pendingPtr   := io.mem.commit.pendingPtr.toUInt
+    probe.redirect     := io.frontend.redirect
+    probe.fenceI       := io.frontend.fencei
+  }
   val ftqCommit = Module(new ansercore.backend.rob.RobFtqCommit)
-  ftqCommit.io.retired.valid := rob.io.commits.commitValid.asUInt.orR
+  ftqCommit.io.retired.valid   := rob.io.commits.commitValid.asUInt.orR
   val lastCommit = PriorityMux(rob.io.commits.commitValid.zip(rob.io.commits.info).reverse)
   ftqCommit.io.retired.bits.ptr    := lastCommit.ftqPtr
   ftqCommit.io.retired.bits.offset := lastCommit.ftqOffset

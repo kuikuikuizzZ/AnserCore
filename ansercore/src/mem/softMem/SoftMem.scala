@@ -3,21 +3,18 @@
 
 package ansercore.mem.softMem
 
-import ansercore.backend.BackendMemIO
 import ansercore.backend.Bundles._
 import ansercore.backend.exu.ExecKind
 import ansercore.backend.issue.{IssueUtils, Load, StoreAddress, StoreData}
-import ansercore.mem.AnsMemFeedbackAction
+import ansercore.mem.{AnsMemFeedbackAction, MemBlock}
 import chisel3._
 import chisel3.util._
 
 final case class SoftMemParams(instanceId: Int = 0, checkProtocol: Boolean = true)
 
 /** Simulation LSU. The only state outside the model is the registered DPI reply and protocol assertions. */
-class SoftMem(val params: BundleParams = BundleParams(), val config: SoftMemParams = SoftMemParams()) extends Module {
-  val io = IO(new Bundle {
-    val mem = Flipped(new BackendMemIO(params))
-  })
+class SoftMem(params: BundleParams = BundleParams(), val config: SoftMemParams = SoftMemParams())
+    extends MemBlock(params) {
   private val m = io.mem
   private val layout = new SoftMemDpiLayout(params)
   private val dpi = Module(new SoftMemDpi(layout, config.instanceId))

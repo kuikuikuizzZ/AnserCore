@@ -13,6 +13,11 @@ import chisel3.util.{Cat, log2Ceil}
 import java.nio.charset.StandardCharsets
 import java.util.zip.CRC32
 
+/** Generate the ABI header for any top that embeds this memory model. */
+object SoftMemDpiLayout {
+  def header(params: BundleParams): String = new SoftMemDpiLayout(params).header
+}
+
 /** Field offsets are in bits, starting with the low bit of svBitVecVal[0]. */
 private[softMem] final class SoftMemDpiLayout(p: BundleParams) {
   require(p.xlen == 64 && p.queueIndexWidth <= 8)

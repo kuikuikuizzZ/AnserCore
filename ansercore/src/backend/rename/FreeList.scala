@@ -76,6 +76,13 @@ abstract class BaseFreeList(val size: Int, val physicalRegs: Int, params: Bundle
   snapshotGen.io.redirect := io.redirect
   snapshotGen.io.flushVec := io.snpt.flushVec
   val snapshots = snapshotGen.io.snapshots
+  // Preserve the selected payload while redirect recovery traverses its two registered stages; the directory may
+  // invalidate or reuse the slot before the restored head pointer is consumed.
+  val selectedSnapshot = Mux(io.snpt.useSnpt, snapshots(io.snpt.snptSelect), 0.U.asTypeOf(headPtr))
+  val lastCycleSnapshot = RegNext(
+    RegNext(selectedSnapshot, 0.U.asTypeOf(headPtr)),
+    0.U.asTypeOf(headPtr),
+  )
 
   io.snapshotFull     := snapshotGen.io.full
   io.snapshotValids   := snapshotGen.io.valids
@@ -88,12 +95,12 @@ abstract class BaseFreeList(val size: Int, val physicalRegs: Int, params: Bundle
   val walkCount           = PopCount(io.walkReq)
   val redirectedHeadPtr   = Mux(
     lastCycleSnpt.useSnpt,
-    snapshots(lastCycleSnpt.snptSelect) + walkCount,
+    lastCycleSnapshot + walkCount,
     archHeadPtr + walkCount,
   )
   val redirectedHeadPtrOH = Mux(
     lastCycleSnpt.useSnpt,
-    (snapshots(lastCycleSnpt.snptSelect) + walkCount).toOH,
+    (lastCycleSnapshot + walkCount).toOH,
     (archHeadPtr + walkCount).toOH,
   )
 
@@ -161,9 +168,6 @@ abstract class BaseFreeList(val size: Int, val physicalRegs: Int, params: Bundle
     }
   }
   assert(CircularQueuePtrHelper.distanceBetween(tailPtr, headPtr) <= size.U, "free-list occupancy escaped its range")
-  when(lastCycleRedirect && lastCycleSnpt.useSnpt) {
-    assert(snapshotGen.io.valids(lastCycleSnpt.snptSelect), "free list selected an invalid snapshot")
-  }
 }
 
 /** Integer free list with move elimination. */

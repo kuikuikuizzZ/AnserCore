@@ -138,7 +138,7 @@ sv-backend-dpi div_cycles="1" fdiv_cycles="1": (_exu-dpi-libs "build")
 
 # Connect the same model to the real frontend with external memory services.
 sv-frontend-backend-dpi div_cycles="1" fdiv_cycles="1": (_exu-dpi-libs "build")
-    mill -i ansercore.runMain ansercore.FrontendBackendMain out/exu-dpi/frontend-backend dpi {{ div_cycles }} {{ fdiv_cycles }}
+    mill -i ansercore.runMain ansercore.FrontendBackendMain out/exu-dpi/frontend-backend --mem=external-test dpi {{ div_cycles }} {{ fdiv_cycles }}
 
 # Check the C ABI and independent integer and floating-point vectors without RTL elaboration.
 test-exu-dpi-native: (_exu-dpi-libs "--test")
@@ -149,4 +149,24 @@ test-exu-dpi: test-exu-dpi-native
 
 # Generate the real frontend/backend composition with system ports exposed.
 sv-frontend-backend:
-    mill -i ansercore.runMain ansercore.FrontendBackendMain out/frontend-backend
+    mill -i ansercore.runMain ansercore.FrontendBackendMain out/frontend-backend --mem=external-test
+
+# Ideal LSU model and the real frontend/backend with EXU DPI; no DRAMsim3 required.
+sv-softmem:
+    make -C rtl-sim/ext/softMem rtl
+
+test-softmem-native:
+	make -C rtl-sim/sim JOBS={{ TEST_JOBS }} test-native
+
+test-softmem:
+    make -C rtl-sim/sim JOBS={{ TEST_JOBS }} regression
+
+build-am-sim:
+    make -C rtl-sim/sim JOBS={{ TEST_JOBS }} build-am-sim
+
+test-am image:
+    out/sim/am-sim --image="{{ image }}" --am-ebreak
+
+# Optional instruction refill timing through the existing DRAMsim3 service.
+test-softmem-dram dram_src=(INSTALL_DIR / "repo/DRAMsim3"):
+    make -C rtl-sim/sim JOBS={{ TEST_JOBS }} DRAM_SRC="{{ dram_src }}" integration
