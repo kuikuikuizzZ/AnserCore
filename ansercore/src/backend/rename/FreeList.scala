@@ -30,8 +30,11 @@ object FreeListPtr {
 }
 
 class FreeListIO(val params: BundleParams, val size: Int) extends Bundle {
-  val redirect = Input(Bool())
-  val walk     = Input(Bool())
+  val redirect       = Input(Bool())
+  val cancelRecovery = Input(Bool())
+  val restoreDone    = Output(Bool())
+  val replaySafeNext = Output(Bool())
+  val walk           = Input(Bool())
 
   val allocateReq    = Input(Vec(params.renameWidth, Bool()))
   val walkReq        = Input(Vec(rabCommitWidth, Bool()))
@@ -75,10 +78,10 @@ abstract class BaseFreeList(val size: Int, val physicalRegs: Int, params: Bundle
   snapshotGen.io.deq      := io.snpt.snptDeq
   snapshotGen.io.redirect := io.redirect
   snapshotGen.io.flushVec := io.snpt.flushVec
-  val snapshots = snapshotGen.io.snapshots
+  val snapshots         = snapshotGen.io.snapshots
   // Preserve the selected payload while redirect recovery traverses its two registered stages; the directory may
   // invalidate or reuse the slot before the restored head pointer is consumed.
-  val selectedSnapshot = Mux(io.snpt.useSnpt, snapshots(io.snpt.snptSelect), 0.U.asTypeOf(headPtr))
+  val selectedSnapshot  = Mux(io.snpt.useSnpt, snapshots(io.snpt.snptSelect), 0.U.asTypeOf(headPtr))
   val lastCycleSnapshot = RegNext(
     RegNext(selectedSnapshot, 0.U.asTypeOf(headPtr)),
     0.U.asTypeOf(headPtr),
@@ -89,8 +92,10 @@ abstract class BaseFreeList(val size: Int, val physicalRegs: Int, params: Bundle
   io.snapshotEnqIndex := snapshotGen.io.enqIndex
 
   // Redirect/snapshot recovery reaches headPtr after two cycles, matching Kunminghu.
-  val lastCycleRedirect = RegNext(RegNext(io.redirect, false.B), false.B)
-  val lastCycleSnpt     = RegNext(RegNext(io.snpt, 0.U.asTypeOf(io.snpt)))
+  val restorePending    = RegNext(io.redirect && !io.cancelRecovery, false.B)
+  val lastCycleRedirect = RegNext(restorePending && !io.cancelRecovery, false.B) && !io.cancelRecovery
+  io.restoreDone := RegNext(lastCycleRedirect, false.B) && !io.cancelRecovery
+  val lastCycleSnpt = RegNext(RegNext(io.snpt, 0.U.asTypeOf(io.snpt)))
 
   val walkCount           = PopCount(io.walkReq)
   val redirectedHeadPtr   = Mux(
@@ -125,7 +130,7 @@ abstract class BaseFreeList(val size: Int, val physicalRegs: Int, params: Bundle
   numAllocate := Mux(io.walk, PopCount(io.walkReq), PopCount(io.allocateReq))
   val headPtrAllocate   = Mux(lastCycleRedirect, redirectedHeadPtr, headPtr + numAllocate)
   val headPtrOHAllocate = Mux(lastCycleRedirect, redirectedHeadPtrOH, headPtrOHVec(numAllocate))
-  val realDoAllocate    = lastCycleRedirect || (!io.redirect && doAllocate)
+  val realDoAllocate    = lastCycleRedirect || (!io.cancelRecovery && !io.redirect && doAllocate)
   headPtr   := Mux(realDoAllocate, headPtrAllocate, headPtr)
   headPtrOH := Mux(realDoAllocate, headPtrOHAllocate, headPtrOH)
 
@@ -152,7 +157,9 @@ abstract class BaseFreeList(val size: Int, val physicalRegs: Int, params: Bundle
       CircularQueuePtrHelper.distanceBetween(tailPtr, headPtr),
     ),
   )
-  io.canAllocate := RegNext(freeRegCnt >= width.U, false.B)
+  io.canAllocate    := RegNext(freeRegCnt >= width.U, false.B)
+  // With the head stable this edge also refreshes canAllocate, even for an empty replay.
+  io.replaySafeNext := !io.cancelRecovery && !io.redirect && !restorePending && !realDoAllocate
 
   for (i <- 0 until rabCommitWidth) {
     when(io.freeReq(i)) {
