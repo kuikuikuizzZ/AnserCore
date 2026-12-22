@@ -102,7 +102,8 @@ class Backend(
   rob.io.redirectIn                      := ctrlBlock.io.redirectOut
   rob.io.snapshotRestore                 := ctrlBlock.io.snapshotRestore
   rob.io.restoreDone                     := ctrlBlock.io.restoreDone
-  rob.io.walkApplied                     := ctrlBlock.io.walkApplied
+  rob.io.commitSafeNext                  := ctrlBlock.io.commitSafeNext
+  rob.io.replaySafeNext                  := ctrlBlock.io.replaySafeNext
   ctrlBlock.io.robFlush                  := rob.io.flushOut
   ctrlBlock.io.robHead                   := rob.io.robDeqPtr
   ctrlBlock.io.robTail                   := rob.io.debug.enqPtr
@@ -440,21 +441,29 @@ class Backend(
   io.debug.rob                 := rob.io.debug
   io.debug.robCommits          := rob.io.commits
   io.simProbe.foreach { probe =>
-    probe.intWrites     := wbDp.io.toIntRf
-    probe.rab           := rob.io.rabCommits
-    probe.rabPending    := rob.io.debug.rabPending
-    probe.retiredDests  := rob.io.commits.info
+    probe.branchAccepted := wbDp.io.redirect.valid && wbDp.io.branchAccepted
+    probe.restore        := rob.io.restore
+    probe.restoreDone    := rob.io.restoreDone
+    for ((event, pipe) <- probe.exuFire.zip(exuPipe)) {
+      event.valid          := pipe.io.out.fire
+      event.bits.robIdx    := pipe.io.out.bits.robIdx
+      event.bits.robUopIdx := pipe.io.out.bits.robUopIdx
+    }
+    probe.intWrites      := wbDp.io.toIntRf
+    probe.rab            := rob.io.rabCommits
+    probe.rabPending     := rob.io.debug.rabPending
+    probe.retiredDests   := rob.io.commits.info
       .zip(rob.io.commits.commitValid)
       .map { case (info, valid) => Mux(valid, info.realDestSize, 0.U) }
       .reduce(_ +& _)
-    probe.trap.valid    := rob.io.csr.trapRequest.fire
-    probe.trap.bits     := rob.io.csr.trapRequest.bits
-    probe.pendingPtr    := io.mem.commit.pendingPtr.toUInt
-    probe.retirePcValid := rob.io.commits.commitValid.asUInt.orR
-    probe.retirePc      := pcService.io.debugPc
-    probe.redirect      := io.frontend.redirect
-    probe.fenceI        := io.frontend.fencei
-    probe.mmuContext    := csr.io.mmuContext
+    probe.trap.valid     := rob.io.csr.trapRequest.fire
+    probe.trap.bits      := rob.io.csr.trapRequest.bits
+    probe.pendingPtr     := io.mem.commit.pendingPtr.toUInt
+    probe.retirePcValid  := rob.io.commits.commitValid.asUInt.orR
+    probe.retirePc       := pcService.io.debugPc
+    probe.redirect       := io.frontend.redirect
+    probe.fenceI         := io.frontend.fencei
+    probe.mmuContext     := csr.io.mmuContext
   }
   val ftqCommit = Module(new ansercore.backend.rob.RobFtqCommit)
   ftqCommit.io.retired.valid   := rob.io.commits.commitValid.asUInt.orR

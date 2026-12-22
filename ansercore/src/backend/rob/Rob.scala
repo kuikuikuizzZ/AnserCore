@@ -35,57 +35,84 @@ class Rob(
 
   val boundaryPcPending = RegInit(false.B)
 
-  // Apply already committed mappings, restore rename state, replay surviving mappings, then
-  // wait for those writes to take effect. Keep the phase order and existing pipeline waits.
-  val idle :: waitCommittedMappings :: requestRenameRestore :: waitRenameRestore :: replaySurvivingMappings :: waitReplayApplied :: Nil =
-    Enum(6)
+  // Drain already retired destinations, then overlap ROB scanning with the rename restore.
+  val idle :: drain :: recover :: Nil = Enum(3)
+  val recoveryState                   = RegInit(idle)
+  val redirectBroadcastPending        = RegInit(false.B)
+  val retainedTail                    = RegInit(0.U.asTypeOf(new RobPtr(config)))
+  val walkPtr                         = RegInit(0.U.asTypeOf(new RobPtr(config)))
+  val restoreOutstanding              = RegInit(false.B)
+  val restoreSeen                     = RegInit(false.B)
+  val scanDone                        = RegInit(false.B)
+  val finishPending                   = RegInit(false.B)
 
-  val recoveryState            = RegInit(idle)
-  val redirectBroadcastPending = RegInit(false.B)
-  val retainedTail             = RegInit(0.U.asTypeOf(new RobPtr(config)))
-  val walkPtr                  = RegInit(0.U.asTypeOf(new RobPtr(config)))
-  val recoveryWaitCycles       = RegInit(0.U(2.W))
-  val snapshot                 = RegInit(0.U.asTypeOf(io.snapshotRestore))
-  val recovering               = recoveryState =/= idle || io.redirectIn.valid || redirectBroadcastPending
+  val redirect   = io.redirectIn.valid
+  val recovering = recoveryState =/= idle || redirect || redirectBroadcastPending
   io.recovering := recovering || boundary.io.boundaryProtectionActive
-  io.restore    := recoveryState === requestRenameRestore && !io.redirectIn.valid
+
+  // The snapshot directory registered its selection on the broadcast edge. Both FIFOs and
+  // Rename sample the same selection here; the fallback RAB head includes the entire drain.
+  val startRecovery = recoveryState === drain && !redirect && rab.io.commitEnd && io.commitSafeNext
+  val snapshot      = io.snapshotRestore
+  val robBase       = Mux(snapshot.valid, snapshot.bits.robPtr, commit.io.deqPtr)
+  io.restore             := startRecovery
+  rab.io.startWalk.valid := startRecovery
+  rab.io.startWalk.bits  := Mux(snapshot.valid, snapshot.bits.rabPtr, rab.io.deqPtr)
+
+  val active     = recoveryState === recover && !redirect
+  val restoreAck = active && restoreOutstanding && io.restoreDone
+  rab.io.replayPermit := active && (restoreSeen || restoreAck) && !finishPending
+
+  // Each seek supplies the next cycle's live bank reads, including the row across a wrap.
+  // A zero-length interval still reports one empty final beat.
+  val scanFire      = active && !scanDone
+  val walkRemaining = (retainedTail.toUInt - walkPtr.toUInt)(config.ptrWidth - 1, 0)
+  val walkCount     = Mux(walkRemaining > config.walkWidth.U, config.walkWidth.U, walkRemaining)
+  val lastScan      = scanFire && walkRemaining <= config.walkWidth.U
+  val nextWalkPtr   = walkPtr + walkCount
+  commitBuffer.io.head       := commit.io.deqPtr
+  commitBuffer.io.recovering := recovering
+  commitBuffer.io.retired    := commit.io.retiredSlots
+  commitBuffer.io.seek.valid := startRecovery || (scanFire && !lastScan)
+  commitBuffer.io.seek.bits  := Mux(startRecovery, robBase, nextWalkPtr)
+  rab.io.walkLast            := lastScan
+
+  // Confirm after the final send: RAB truncates at the advanced pointer, the last RAT
+  // write lands on this edge, and the shared read port must be back at the retirement head.
+  val head            = commit.io.deqPtr
+  val consumedPrefix  = VecInit((0 until config.bankCount).map(i => i.U < head.bank))
+  val commitHeadReady = commitBuffer.io.valid && commitBuffer.io.lineTag === Cat(head.flag, head.row) &&
+    commitBuffer.io.consumed.asUInt === consumedPrefix.asUInt
+  val finish          = active && finishPending && restoreSeen && scanDone &&
+    rab.io.walkEnd && io.replaySafeNext && commitHeadReady
+  rab.io.finish := finish
 
   when(boundary.io.flush.valid && io.flushAccepted)(redirectBroadcastPending := true.B)
-  when(io.redirectIn.valid) {
+  when(redirect) {
     redirectBroadcastPending := false.B
     retainedTail             := RobPtr.fromUInt(io.redirectIn.bits.robIdx, config) +
       Mux(io.redirectIn.bits.flushItself, 0.U, 1.U)
-    recoveryState            := waitCommittedMappings
-    recoveryWaitCycles       := 0.U
-  }.otherwise {
-    switch(recoveryState) {
-      is(waitCommittedMappings) {
-        when(!rab.io.commitEnd)(recoveryWaitCycles := 0.U)
-          .elsewhen(recoveryWaitCycles === 3.U)(recoveryState := requestRenameRestore)
-          .otherwise(recoveryWaitCycles := recoveryWaitCycles + 1.U)
-      }
-      is(requestRenameRestore) {
-        snapshot      := io.snapshotRestore
-        recoveryState := waitRenameRestore
-      }
-      is(waitRenameRestore) {
-        when(io.restoreDone) {
-          walkPtr       := Mux(snapshot.valid, snapshot.bits.robPtr, commit.io.deqPtr)
-          recoveryState := replaySurvivingMappings
-        }
-      }
-      is(replaySurvivingMappings) {
-        walkPtr := walkPtr + PopCount(io.commits.walkValid)
-        when(rab.io.walkEnd) {
-          recoveryState      := waitReplayApplied
-          recoveryWaitCycles := 0.U
-        }
-      }
-      is(waitReplayApplied) {
-        when(recoveryWaitCycles =/= 3.U)(recoveryWaitCycles              := recoveryWaitCycles + 1.U)
-        when(recoveryWaitCycles === 3.U && io.walkApplied)(recoveryState := idle)
-      }
+  }
+  when(redirect || finish) {
+    recoveryState      := Mux(redirect, drain, idle)
+    restoreOutstanding := false.B
+    restoreSeen        := false.B
+    scanDone           := false.B
+    finishPending      := false.B
+  }.elsewhen(startRecovery) {
+    recoveryState      := recover
+    restoreOutstanding := true.B
+    walkPtr            := robBase
+  }.elsewhen(active) {
+    when(restoreAck) {
+      restoreOutstanding := false.B
+      restoreSeen        := true.B
     }
+    when(scanFire) {
+      walkPtr  := nextWalkPtr
+      scanDone := lastScan
+    }
+    when(rab.io.walkWillEnd)(finishPending := true.B)
   }
 
   enqPtr.io.needAlloc         := io.enq.needAlloc
@@ -155,18 +182,6 @@ class Rob(
     }
   }
 
-  val walkRemaining = (retainedTail.toUInt - walkPtr.toUInt)(config.ptrWidth - 1, 0)
-  val walkCount     = Mux(walkRemaining > config.walkWidth.U, config.walkWidth.U, walkRemaining)
-  commitBuffer.io.head       := commit.io.deqPtr
-  commitBuffer.io.recovering := recovering
-  commitBuffer.io.retired    := commit.io.retiredSlots
-  commitBuffer.io.seek.valid := !io.redirectIn.valid &&
-    ((recoveryState === waitRenameRestore && io.restoreDone) || recoveryState === replaySurvivingMappings)
-  commitBuffer.io.seek.bits  := Mux(
-    recoveryState === waitRenameRestore,
-    Mux(snapshot.valid, snapshot.bits.robPtr, commit.io.deqPtr),
-    walkPtr + walkCount,
-  )
   val walkPtrs = (0 until config.walkWidth).map(i => walkPtr + i.U)
   for ((bank, bankIndex) <- banks.zipWithIndex) {
     bank.io.head      := commit.io.deqPtr
@@ -317,8 +332,8 @@ class Rob(
   exceptionGen.io.retireBase                := commit.io.deqPtr.toUInt
   exceptionGen.io.retireCount               := commit.io.deqCount
 
-  io.commits             := commit.io.commits
-  io.commits.isWalk      := recoveryState === replaySurvivingMappings && !io.redirectIn.valid
+  io.commits        := commit.io.commits
+  io.commits.isWalk := scanFire
   for (lane <- 0 until config.walkWidth) {
     io.commits.walkValid(lane)             := io.commits.isWalk && lane.U < walkRemaining
     io.commits.walkInfo(lane).realDestSize := walkEntries(lane).realDestSize
@@ -329,23 +344,19 @@ class Rob(
       )
     }
   }
-  rab.io.demand          := PopCount(io.enq.needAlloc)
-  rab.io.commitSize      := sumCounts(
+  rab.io.demand     := PopCount(io.enq.needAlloc)
+  rab.io.commitSize := sumCounts(
     io.commits.info
       .zip(io.commits.commitValid)
       .map { case (info, valid) => Mux(valid, info.realDestSize, 0.U) }
   )
-  rab.io.recovering      := recovering
-  rab.io.redirect        := io.redirectIn.valid
-  rab.io.startWalk.valid := recoveryState === waitRenameRestore && io.restoreDone && !io.redirectIn.valid
-  rab.io.startWalk.bits  := Mux(snapshot.valid, snapshot.bits.rabPtr, rab.io.deqPtr)
-  rab.io.walkSize        := sumCounts(
+  rab.io.recovering := recovering
+  rab.io.redirect   := io.redirectIn.valid
+  rab.io.walkSize   := sumCounts(
     io.commits.walkInfo
       .zip(io.commits.walkValid)
       .map { case (info, valid) => Mux(valid, info.realDestSize, 0.U) }
   )
-  rab.io.walkLast        := recoveryState === replaySurvivingMappings && walkRemaining <= config.walkWidth.U
-  rab.io.finish          := recoveryState === replaySurvivingMappings && rab.io.walkEnd && !io.redirectIn.valid
 
   io.rabCommits         := rab.io.rabCommits
   io.robDeqPtr          := commit.io.deqPtr

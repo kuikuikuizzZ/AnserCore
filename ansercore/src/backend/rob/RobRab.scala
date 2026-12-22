@@ -15,23 +15,25 @@ class RabPtr(size: Int) extends CircularQueuePtr[RabPtr](size) {
 }
 
 class RobRabIO(val params: BundleParams, val config: RobParams) extends Bundle {
-  val enq        = Input(Vec(config.renameWidth, Valid(new ansercore.backend.dispatch.RobAdmission(params))))
-  val demand     = Input(UInt(config.enqueueCountWidth.W))
-  val commitSize = Input(UInt(config.rabCommitCountWidth.W))
-  val redirect   = Input(Bool())
-  val recovering = Input(Bool())
-  val startWalk  = Input(Valid(new RabPtr(config.rabSize)))
-  val walkSize   = Input(UInt(config.rabWalkCountWidth.W))
-  val walkLast   = Input(Bool())
-  val finish     = Input(Bool())
-  val canAccept  = Output(Bool())
-  val commitEnd  = Output(Bool())
-  val walkEnd    = Output(Bool())
-  val enqPtr     = Output(new RabPtr(config.rabSize))
-  val deqPtr     = Output(new RabPtr(config.rabSize))
-  val occupancy  = Output(UInt(config.rabPtrWidth.W))
-  val pending    = Output(UInt(config.rabPtrWidth.W))
-  val rabCommits = Output(new RabCommitIO(params))
+  val enq          = Input(Vec(config.renameWidth, Valid(new ansercore.backend.dispatch.RobAdmission(params))))
+  val demand       = Input(UInt(config.enqueueCountWidth.W))
+  val commitSize   = Input(UInt(config.rabCommitCountWidth.W))
+  val redirect     = Input(Bool())
+  val recovering   = Input(Bool())
+  val startWalk    = Input(Valid(new RabPtr(config.rabSize)))
+  val walkSize     = Input(UInt(config.rabWalkCountWidth.W))
+  val walkLast     = Input(Bool())
+  val replayPermit = Input(Bool())
+  val finish       = Input(Bool())
+  val canAccept    = Output(Bool())
+  val commitEnd    = Output(Bool())
+  val walkWillEnd  = Output(Bool())
+  val walkEnd      = Output(Bool())
+  val enqPtr       = Output(new RabPtr(config.rabSize))
+  val deqPtr       = Output(new RabPtr(config.rabSize))
+  val occupancy    = Output(UInt(config.rabPtrWidth.W))
+  val pending      = Output(UInt(config.rabPtrWidth.W))
+  val rabCommits   = Output(new RabCommitIO(params))
 }
 
 /** Destination FIFO. ROB retirement grants credits; RAB retirement consumes up to four. */
@@ -62,11 +64,16 @@ class RobRab(val params: BundleParams, val config: RobParams) extends Module {
 
   val commitCount =
     Mux(walking || io.redirect, 0.U, Mux(commitBudget > config.rabCommitWidth.U, config.rabCommitWidth.U, commitBudget))
+  // New scan credits are registered even before the restore acknowledgement. Only credits
+  // present at the start of this cycle can reach the shared rename write ports.
+  val maySend     = walking && io.replayPermit && !io.redirect
   val walkCount   =
-    Mux(!walking || io.redirect, 0.U, Mux(walkBudget > config.rabCommitWidth.U, config.rabCommitWidth.U, walkBudget))
+    Mux(!maySend, 0.U, Mux(walkBudget > config.rabCommitWidth.U, config.rabCommitWidth.U, walkBudget))
+  val budgetNext  = (walkBudget +& io.walkSize) - walkCount
+  io.walkWillEnd         := maySend && lastSeen && walkBudget <= config.rabCommitWidth.U
   io.rabCommits          := 0.U.asTypeOf(io.rabCommits)
   io.rabCommits.isCommit := !walking && !io.redirect && commitCount.orR
-  io.rabCommits.isWalk   := walking && !io.redirect
+  io.rabCommits.isWalk   := maySend
   for (lane <- 0 until config.rabCommitWidth) {
     io.rabCommits.commitValid(lane) := lane.U < commitCount
     io.rabCommits.walkValid(lane)   := lane.U < walkCount
@@ -88,7 +95,13 @@ class RobRab(val params: BundleParams, val config: RobParams) extends Module {
     lastSeen   := false.B
   }.elsewhen(walking) {
     walkPtr    := walkPtr + walkCount
-    walkBudget := walkBudget + io.walkSize - walkCount
+    walkBudget := budgetNext
+    assert(walkCount <= walkBudget, "RAB replay budget underflow")
+    assert(
+      budgetNext <= CircularQueuePtrHelper.distanceBetween(enqPtr, walkPtr + walkCount),
+      "RAB replay exceeds remaining destinations",
+    )
+    when(lastSeen)(assert(!io.walkSize.orR && !io.walkLast, "ROB scan continued past its final beat"))
     when(io.walkLast)(lastSeen := true.B)
     when(io.finish) {
       assert(io.walkEnd, "RAB truncated before replay finished")
@@ -100,6 +113,7 @@ class RobRab(val params: BundleParams, val config: RobParams) extends Module {
   val occupancy = CircularQueuePtrHelper.distanceBetween(enqPtr, deqPtr)
   io.canAccept := !io.recovering && occupancy +& io.demand <= (config.rabSize - config.rabDispatchReserve).U
   io.commitEnd := commitBudget === 0.U && !io.commitSize.orR
+  // Confirmation deliberately revokes replayPermit while keeping this condition visible.
   io.walkEnd   := walking && lastSeen && walkBudget === 0.U
   io.enqPtr    := enqPtr
   io.deqPtr    := deqPtr

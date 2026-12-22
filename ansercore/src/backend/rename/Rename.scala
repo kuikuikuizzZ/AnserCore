@@ -24,7 +24,8 @@ class RenameIO(val params: BundleParams = BundleParams()) extends Bundle {
   val recovering      = Input(Bool())
   val restore         = Input(Bool())
   val restoreDone     = Output(Bool())
-  val walkApplied     = Output(Bool())
+  val commitSafeNext  = Output(Bool())
+  val replaySafeNext  = Output(Bool())
   val snapshotCreated = Output(Valid(new SnapshotCreate(params, RobParams.from(params))))
 
   val redirect     = Input(Valid(new RenameRedirect(params)))
@@ -64,17 +65,20 @@ class Rename(val params: BundleParams = BundleParams()) extends Module {
   val phyWidth = params.physicalRegWidth
   val robWidth = params.robIndexWidth
 
-  val io = IO(new RenameIO(params))
-  // ROB holds recovery through drain/restore/walk; only its restore pulse resets RAT/FreeLists.
-  io.restoreDone := RegNext(RegNext(RegNext(io.restore, false.B), false.B), false.B)
-  val walkWrite = io.rabCommits.isWalk && io.rabCommits.walkValid.asUInt.orR
-  io.walkApplied := !walkWrite && !RegNext(walkWrite, false.B) &&
-    !RegNext(RegNext(walkWrite, false.B), false.B)
-
+  val io           = IO(new RenameIO(params))
   val compressUnit = Module(new CompressUnit(params))
   val intFreeList  = Module(new MEFreeList(params))
   val fpFreeList   = Module(new StdFreeList(params))
   val ratManager   = Module(new RenameTableManager(params))
+
+  // The broadcast cancels speculative work. Only the subsequent ROB pulse installs a base.
+  val cancelRecovery = io.redirect.valid
+  val restored       = Seq(ratManager.io.restoreDone, intFreeList.io.restoreDone, fpFreeList.io.restoreDone)
+  io.restoreDone    := restored.reduce(_ && _)
+  assert(restored.reduce(_ || _) === io.restoreDone, "RAT and free-list restores must complete together")
+  io.commitSafeNext := ratManager.io.commitSafeNext
+  io.replaySafeNext := ratManager.io.replaySafeNext &&
+    intFreeList.io.replaySafeNext && fpFreeList.io.replaySafeNext
 
   // Output DynInst buffer shared by snapshot generation and final output.
   val uops = Wire(Vec(width, new DynInst(params)))
@@ -87,9 +91,10 @@ class Rename(val params: BundleParams = BundleParams()) extends Module {
   fpFreeList.io.doAllocate  := (dispatchCanAccept && !io.recovering && !io.redirect.valid) || io.rabCommits.isWalk
 
   for (freeList <- Seq(intFreeList, fpFreeList)) {
-    freeList.io.redirect := io.restore
-    freeList.io.walk     := io.rabCommits.isWalk
-    freeList.io.commit   := io.rabCommits
+    freeList.io.redirect       := io.restore
+    freeList.io.cancelRecovery := cancelRecovery
+    freeList.io.walk           := io.rabCommits.isWalk
+    freeList.io.commit         := io.rabCommits
   }
 
   // Early RAT requests use addresses driven before T1; read data stays inside Rename.
@@ -104,8 +109,9 @@ class Rename(val params: BundleParams = BundleParams()) extends Module {
       ratManager.io.fpReadPorts(i)(j).addr := io.fpReadPorts(i)(j).addr
     }
   }
-  ratManager.io.redirect   := io.restore
-  ratManager.io.rabCommits := io.rabCommits
+  ratManager.io.redirect       := io.restore
+  ratManager.io.cancelRecovery := cancelRecovery
+  ratManager.io.rabCommits     := io.rabCommits
 
   // ROB compression.
   compressUnit.io.in.zip(io.in).foreach { case (sink, source) =>

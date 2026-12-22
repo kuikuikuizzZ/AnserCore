@@ -19,6 +19,10 @@ class RenameTableIO(val params: BundleParams, val isInteger: Boolean) extends Bu
   val tableWidth = log2Ceil(32)
 
   val redirect       = Input(Bool())
+  val cancelRecovery = Input(Bool())
+  val restoreDone    = Output(Bool())
+  val commitSafeNext = Output(Bool())
+  val replaySafeNext = Output(Bool())
   val readPorts      =
     Vec(
       (if (isInteger) intReadPorts else fpReadPorts) * params.renameWidth,
@@ -57,13 +61,22 @@ class RenameTable(val isInteger: Boolean, val params: BundleParams = BundleParam
 
   // T0 specWritePorts take effect as t1WSpec in T1; reads register their address in T0 and access the table in T1.
   // Bypass T0 write data into the T1 read result.
-  val t1Redirect = RegNext(io.redirect, false.B)
+  val t1Redirect = RegNext(io.redirect && !io.cancelRecovery, false.B)
   val t1Raddr    = io.readPorts.map(port => RegEnable(port.addr, !port.hold))
   val t1Rdata    = VecInit(t1Raddr.map(specTable(_)))
-  val t1WSpec    = RegNext(Mux(io.redirect, 0.U.asTypeOf(io.specWritePorts), io.specWritePorts))
+  val clearSpec  = io.redirect || io.cancelRecovery
+  val t1WSpec    = RegNext(Mux(clearSpec, 0.U.asTypeOf(io.specWritePorts), io.specWritePorts))
   val t1Snpt     = RegNext(io.snpt, 0.U.asTypeOf(io.snpt))
   val t2Snpt     = RegNext(t1Snpt, 0.U.asTypeOf(io.snpt))
-  val t2Redirect = RegNext(t1Redirect, false.B)
+  val t2Redirect = RegNext(t1Redirect && !io.cancelRecovery, false.B) && !io.cancelRecovery
+  io.restoreDone := RegNext(t2Redirect, false.B) && !io.cancelRecovery
+
+  // An integer commit needs one more reference check before its old register can be returned.
+  // The free list accepts returns unconditionally on the same edge as the restore request.
+  val committing = io.archWritePorts.map(_.wen).reduce(_ || _)
+  io.commitSafeNext := !committing && (if (isInteger) !RegNext(committing, false.B) else true.B)
+  // A pending T1 write retires on this edge. No later write may be entering the pipe.
+  io.replaySafeNext := !clearSpec && !t1Redirect && !t2Redirect && !io.specWritePorts.map(_.wen).reduce(_ || _)
 
   val snapshotGen = Module(new SnapshotGenerator(specTable))
   snapshotGen.io.enq      := t1Snpt.snptEnq
@@ -89,14 +102,14 @@ class RenameTable(val isInteger: Boolean, val params: BundleParams = BundleParam
       Mux(VecInit(matchVec).asUInt.orR, wMatch, specTable(entry)),
     )
   }
-  specTable := specTableNext
+  when(!io.cancelRecovery)(specTable := specTableNext)
 
   // Read ports prioritize write bypass over stored table contents.
   for ((port, i) <- io.readPorts.zipWithIndex) {
     val t0Bypass   = io.specWritePorts.map { w =>
       w.wen && Mux(port.hold, w.addr === t1Raddr(i), w.addr === port.addr)
     }
-    val t1Bypass   = RegNext(Mux(io.redirect, 0.U.asTypeOf(VecInit(t0Bypass)), VecInit(t0Bypass)))
+    val t1Bypass   = RegNext(Mux(clearSpec, 0.U.asTypeOf(VecInit(t0Bypass)), VecInit(t0Bypass)))
     // bypass youngest write for same physical register
     val bypassData = BitUtils.priorityMux(t1Bypass.reverse, t1WSpec.map(_.data).reverse)
     port.data := Mux(t1Bypass.asUInt.orR, bypassData, t1Rdata(i))
@@ -146,9 +159,13 @@ class RenameTableManagerIO(val params: BundleParams) extends Bundle {
   val intAddrWidth = log2Ceil(intLogicRegs)
   val fpAddrWidth  = log2Ceil(fpLogicRegs)
 
-  val redirect   = Input(Bool())
-  val rabCommits = Input(new RabCommitIO(params))
-  val snpt       = Input(new SnapshotPort(params))
+  val redirect       = Input(Bool())
+  val cancelRecovery = Input(Bool())
+  val restoreDone    = Output(Bool())
+  val commitSafeNext = Output(Bool())
+  val replaySafeNext = Output(Bool())
+  val rabCommits     = Input(new RabCommitIO(params))
+  val snpt           = Input(new SnapshotPort(params))
 
   val intReadPorts   =
     Vec(
@@ -184,9 +201,14 @@ class RenameTableManager(val params: BundleParams = BundleParams()) extends Modu
   val fpRat  = Module(new RenameTable(isInteger = false, params))
 
   for (rat <- Seq(intRat, fpRat)) {
-    rat.io.redirect := io.redirect
-    rat.io.snpt     := io.snpt
+    rat.io.redirect       := io.redirect
+    rat.io.cancelRecovery := io.cancelRecovery
+    rat.io.snpt           := io.snpt
   }
+  io.restoreDone    := intRat.io.restoreDone && fpRat.io.restoreDone
+  io.commitSafeNext := intRat.io.commitSafeNext && fpRat.io.commitSafeNext
+  io.replaySafeNext := intRat.io.replaySafeNext && fpRat.io.replaySafeNext
+  assert(intRat.io.restoreDone === fpRat.io.restoreDone, "integer and floating restores lost synchronization")
 
   intRat.io.readPorts.zip(io.intReadPorts.flatten).foreach { case (ratPort, port) =>
     ratPort.hold := port.hold
