@@ -4,10 +4,10 @@
 package ansercore
 
 import chisel3._
-import ansercore.backend.{Backend, BackendDebugIO, BackendMemIO, BackendParameters, BackendSimProbe}
+import ansercore.backend.{Backend, BackendDebugIO, BackendMemIO, BackendParameters, BackendRecoveryProbe}
 import ansercore.backend.Bundles.BundleParams
 import ansercore.backend.exu.ExuModel
-import ansercore.backend.exu.csr.CsrPlatformIO
+import ansercore.backend.exu.csr.{CsrMmuContext, CsrPlatformIO}
 import ansercore.frontend.Frontend
 import ansercore.frontend.ifu.icache.ICacheL2IO
 import ansercore.mem.MemModel
@@ -19,6 +19,8 @@ class FrontendBackend(
   val exuModel:       ExuModel     = ExuModel.Stub,
   val memModel:       MemModel     = MemModel.SoftMemDpi(),
   val enableSimProbe: Boolean      = false,
+  val enableSoftMmu:  Boolean      = false,
+  val enableMonitor:  Boolean      = false,
 ) extends Module {
   val io       = IO(new Bundle {
     val resetVector = Input(UInt(BackendParameters.pcWidth.W))
@@ -27,10 +29,19 @@ class FrontendBackend(
     val platform    = Input(new CsrPlatformIO)
     val mem         = Option.when(memModel.external)(new BackendMemIO(params))
     val debug       = Output(new BackendDebugIO(params))
-    val simProbe    = Option.when(enableSimProbe)(Output(new BackendSimProbe(params)))
+    val simProbe    = Option.when(enableSimProbe)(Output(new BackendRecoveryProbe(params)))
+    val mmuContext  = Option.when(enableSoftMmu)(Output(new CsrMmuContext))
   })
   val frontend = Module(new Frontend)
-  val backend  = Module(new Backend(params, exuModel = exuModel, enableSimProbe = enableSimProbe))
+  val backend  = Module(
+    new Backend(
+      params,
+      exuModel       = exuModel,
+      enableSimProbe = enableSimProbe,
+      enableSoftMmu  = enableSoftMmu,
+      enableMonitor  = enableMonitor,
+    )
+  )
   val memBlock = memModel.instantiate(params)
   backend.io.frontend     <> frontend.io.backend
   frontend.io.resetVector := io.resetVector
@@ -41,6 +52,7 @@ class FrontendBackend(
   io.mem.foreach(_ <> backend.io.mem)
   io.debug                := backend.io.debug
   io.simProbe.zip(backend.io.simProbe).foreach { case (sink, source) => sink := source }
+  io.mmuContext.zip(backend.io.mmuContext).foreach { case (sink, source) => sink := source }
 }
 
 object FrontendBackendMain extends App {

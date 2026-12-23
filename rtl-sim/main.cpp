@@ -1,39 +1,25 @@
-/*
- * SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
- *
- * SPDX-License-Identifier: MulanPSL-2.0
- */
+// SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
+// SPDX-License-Identifier: MulanPSL-2.0
 
-#include <cstdio>
-#include <exception>
-
-#include "model/models.hpp"
-#include "service/services.hpp"
-#include "session/options.hpp"
 #include "session/session.hpp"
+#include <iostream>
+
+namespace {
+volatile std::sig_atomic_t interrupted = 0;
+void request_stop(int) { interrupted = 1; }
+} // namespace
 
 int main(int argc, char **argv) {
-  OptionSet options;
-  register_platform_options(options);
-  register_service_options(options);
-  register_model_options(options);
-
-  ParseStatus parsed = options.parse(argc, argv);
-  if (parsed == ParseStatus::HELP) {
-    options.print(argv[0]);
-    return 0;
-  }
-  if (parsed == ParseStatus::ERROR) {
-    return 1;
-  }
-
   try {
-    Session simulation(argc, argv);
-    simulation.run();
-    simulation.finish();
-    return simulation.state() != SessionState::NORMAL;
-  } catch (const std::exception &error) {
-    std::fprintf(stderr, "%s\n", error.what());
+    SimConfig config;
+    const auto PARSED = config.parse(argc, argv);
+    if (PARSED != ParseStatus::OK)
+      return PARSED == ParseStatus::HELP ? 0 : 2;
+    std::signal(SIGINT, request_stop);
+    Session session(config, argc, argv);
+    return session.run(interrupted);
+  } catch (const std::exception &e) {
+    std::cerr << "Simulation failed: " << e.what() << "\n";
     return 1;
   }
 }

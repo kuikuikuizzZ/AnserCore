@@ -20,6 +20,7 @@ enum class ParseStatus {
 enum class ValueKind {
   FLAG,
   NUMBER,
+  WIDE,
   TEXT,
 };
 
@@ -34,6 +35,8 @@ struct RegisteredOption {
 class OptionSet {
 public:
   void add(const char *name, bool *value, const char *help = nullptr,
+           char short_name = 0);
+  void add(const char *name, uint64_t *value, const char *help = nullptr,
            char short_name = 0);
   void add(const char *name, uint32_t *value, const char *help = nullptr,
            char short_name = 0);

@@ -38,16 +38,18 @@ Entering the devshell prints all available commands and `just` recipes; run `men
 Inside the development shell, run:
 
 ```sh
-# Fetch and build dependencies (e.g., DRAMsim3) under install/, then configure via menuconfig.
-just setup
+# Check instruction fetch, paging and external interrupts with small test images.
+make -C rtl-sim JOBS=4 test-linux-platform
 
-# Build and run the AnserCore RTL simulator.
-just core-sim
+# Build and run the real frontend and backend with a raw AM image.
+just compile
+install/bin/ansercore --profile=am --am-ebreak --image=/path/to/am.bin --stats
 ```
 
-Note that `just setup` is **required** before the first build or simulation run; rerun it if you run into dependency or configuration issues.
+The default simple timing model needs no external DRAM library. Use `just setup`
+to configure an optional DRAMSim3 build. The [simulator guide](docs/develop/rtl-sim.md)
+covers firmware images, Linux UART markers, DPI interfaces, tracing and checkpoints.
 
-<<<<<<< HEAD
 ## Acknowledgements
 
 AnserCore is a processor core derived directly from the Kunminghu microarchitecture of [XiangShan](https://github.com/OpenXiangShan/XiangShan), through a combination of design simplification, module rewrites, and partial code reuse. We use the same technology stack as XiangShan. We are deeply grateful to the XiangShan Project and its contributors for making such a high-quality, high-performance processor design openly available for us to study and build upon.
@@ -59,7 +61,7 @@ AnserCore is under heavy development. We are still in the process of reviewing a
 We also perform preliminary automated license, copyright, and code similarity checks in our CI pipeline. The results are provided for reference and may not capture all instances of upstream code reuse.
 
 We especially welcome feedback from contributors to XiangShan and other upstream projects. If you identify any missing or incorrect attribution, licensing issues, or other concerns, please feel free to [open an issue](https://github.com/Yakkhini/AnserCore/issues).
-=======
+
 ## RTL development and tests
 
 The frontend and backend share `ansercore/src` and the Mill 1.1.2 / Scala 2.13.18 /
@@ -76,8 +78,8 @@ just sv-backend
 just sv-frontend-backend
 ```
 
-RTL unit tests and generation do not require DRAMsim3 setup. The existing
-`just setup` and `just core-sim` recipes retain the reference simulator workflow.
+RTL unit tests and generation do not require DRAMsim3 setup.
+`just core-sim` uses the installed system simulator with `CONFIG_SIM_ARGS`.
 `just sv-frontend-backend` generates the real composition with MMU, ICache-L2,
 platform and LSU ports exposed; it does not supply a complete memory system.
 
@@ -96,7 +98,6 @@ CI uses this setting to bound disk usage. `ANSER_TEST_JOBS` controls the
 number of concurrent test workers (default 2; CI uses 1). Each Verilator build
 uses two compilation jobs. Full backend regressions take substantially longer
 than individual protocol suites.
->>>>>>> 872c87a ([backend]: support simfu)
 
 ## LICENSE
 

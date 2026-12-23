@@ -9,7 +9,25 @@
 
 #include <memory>
 
+#include "model/icache/refill.hpp"
+#include "model/mmu/types.hpp"
+#include <functional>
+
 class OptionSet;
+struct PlatformConfig {
+  uint32_t reset_cycles = 4;
+  bool dump_wave = false, dump_wave_full = false;
+  std::string wave_path;
+};
+
+struct PlatformIO {
+  RefillPort refill;
+  MMUContext context{};
+  uint64_t satp = 0, base = 0, size = 0, time = 0, vpn = 0, ppn = 0;
+  bool mtip = false, msip = false, meip = false, seip = false;
+  bool external_itlb = false, fetch = false, page_fault = false,
+       access_fault = false;
+};
 
 class Platform {
 public:
@@ -25,7 +43,9 @@ public:
   virtual void at_clone() = 0;
 };
 
-void register_platform_options(OptionSet &options);
-std::unique_ptr<Platform> create_platform(int argc, char **argv);
+void register_platform_options(OptionSet &options, PlatformConfig &config);
+std::unique_ptr<Platform> create_platform(const PlatformConfig &, PlatformIO &,
+                                          std::function<void()>, int argc,
+                                          char **argv);
 
 #endif

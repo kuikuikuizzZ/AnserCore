@@ -45,14 +45,19 @@ class BackendDebugIO(override val params: BundleParams = BundleParams()) extends
 }
 
 /** Backend frontend and LSU protocol ports; external harnesses supply test stubs. */
-class BackendIO(val params: BundleParams = BundleParams(), enableSimProbe: Boolean = false) extends Bundle {
+class BackendIO(
+  val params:     BundleParams = BundleParams(),
+  enableSimProbe: Boolean      = false,
+  enableSoftMmu:  Boolean      = false,
+) extends Bundle {
   val frontend    = new ansercore.BackendFrontendIO
   val stallReason = Output(new RenameStallReason)
 
-  val platform = Input(new CsrPlatformIO)
-  val mem      = new BackendMemIO(params)
-  val debug    = Output(new BackendDebugIO(params))
-  val simProbe = Option.when(enableSimProbe)(Output(new BackendSimProbe(params)))
+  val platform   = Input(new CsrPlatformIO)
+  val mem        = new BackendMemIO(params)
+  val debug      = Output(new BackendDebugIO(params))
+  val simProbe   = Option.when(enableSimProbe)(Output(new BackendRecoveryProbe(params)))
+  val mmuContext = Option.when(enableSoftMmu)(Output(new CsrMmuContext))
 }
 
 class Backend(
@@ -60,9 +65,11 @@ class Backend(
   val csrParams:      CsrParams    = CsrParams(),
   val exuModel:       ExuModel     = ExuModel.Stub,
   val enableSimProbe: Boolean      = false,
+  val enableSoftMmu:  Boolean      = false,
+  val enableMonitor:  Boolean      = false,
 ) extends Module {
   require(params.renameWidth == BackendParameters.decodeWidth && params.pcWidth == 64 && params.instructionWidth == 32)
-  val io = IO(new BackendIO(params, enableSimProbe))
+  val io = IO(new BackendIO(params, enableSimProbe, enableSoftMmu))
 
   val ctrlBlock = Module(new CtrlBlock(params))
 
@@ -440,6 +447,10 @@ class Backend(
   io.debug.redirectIsInterrupt := ctrlBlock.io.redirectIsInterrupt
   io.debug.rob                 := rob.io.debug
   io.debug.robCommits          := rob.io.commits
+  io.mmuContext.foreach(_ := csr.io.mmuContext)
+  val ftqCommit = Module(new ansercore.backend.rob.RobFtqCommit)
+  ftqCommit.io.retired.valid   := rob.io.commits.commitValid.asUInt.orR
+  val lastCommit = PriorityMux(rob.io.commits.commitValid.zip(rob.io.commits.info).reverse)
   io.simProbe.foreach { probe =>
     probe.branchAccepted := wbDp.io.redirect.valid && wbDp.io.branchAccepted
     probe.restore        := rob.io.restore
@@ -449,29 +460,33 @@ class Backend(
       event.bits.robIdx    := pipe.io.out.bits.robIdx
       event.bits.robUopIdx := pipe.io.out.bits.robUopIdx
     }
-    probe.intWrites      := wbDp.io.toIntRf
     probe.rab            := rob.io.rabCommits
     probe.rabPending     := rob.io.debug.rabPending
-    probe.retiredDests   := rob.io.commits.info
+  }
+  if (enableMonitor) {
+    val probe = Wire(new BackendSimProbe(params))
+    probe.intWrites                    := wbDp.io.toIntRf
+    probe.rab                          := rob.io.rabCommits
+    probe.rabPending                   := rob.io.debug.rabPending
+    probe.retiredDests                 := rob.io.commits.info
       .zip(rob.io.commits.commitValid)
       .map { case (info, valid) => Mux(valid, info.realDestSize, 0.U) }
       .reduce(_ +& _)
-    probe.trap.valid     := rob.io.csr.trapRequest.fire
-    probe.trap.bits      := rob.io.csr.trapRequest.bits
-    probe.pendingPtr     := io.mem.commit.pendingPtr.toUInt
-    probe.retirePcValid  := rob.io.commits.commitValid.asUInt.orR
-    probe.retirePc       := pcService.io.debugPc
-    probe.redirect       := io.frontend.redirect
-    probe.fenceI         := io.frontend.fencei
-    probe.mmuContext     := csr.io.mmuContext
-  }
-  val ftqCommit = Module(new ansercore.backend.rob.RobFtqCommit)
-  ftqCommit.io.retired.valid   := rob.io.commits.commitValid.asUInt.orR
-  val lastCommit = PriorityMux(rob.io.commits.commitValid.zip(rob.io.commits.info).reverse)
-  if (enableSimProbe) {
+    probe.trap.valid                   := rob.io.csr.trapRequest.fire
+    probe.trap.bits                    := rob.io.csr.trapRequest.bits
+    probe.pendingPtr                   := io.mem.commit.pendingPtr.toUInt
+    probe.retirePcValid                := rob.io.commits.commitValid.asUInt.orR
+    probe.retirePc                     := pcService.io.debugPc
+    probe.redirect                     := io.frontend.redirect
+    probe.fenceI                       := io.frontend.fencei
     pcService.io.debugRead.valid       := rob.io.commits.commitValid.asUInt.orR
     pcService.io.debugRead.bits.ptr    := lastCommit.ftqPtr
     pcService.io.debugRead.bits.offset := lastCommit.ftqOffset
+    // A simultaneous functional query always owns the shared FTQ port.
+    val query     = rob.io.pcQuery
+    val pcMatches = !query.valid || (query.bits.ftqPtr.asUInt === lastCommit.ftqPtr.asUInt &&
+      query.bits.ftqOffset === lastCommit.ftqOffset)
+    monitor.SimMonitor.attach(io.debug, probe, rob.io.csr.retiredInstr, pcMatches)
   }
   ftqCommit.io.retired.bits.ptr := lastCommit.ftqPtr
   ftqCommit.io.retired.bits.offset := lastCommit.ftqOffset

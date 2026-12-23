@@ -16,8 +16,6 @@
 
 namespace {
 
-MemoryConfig settings;
-
 std::size_t parse_ram_size(const std::string &text, std::size_t limit) {
   std::size_t value = 0;
   auto last = text.data() + text.size();
@@ -83,11 +81,28 @@ bool MemoryService::write(uint64_t offset, std::size_t len, const void *data) {
   return true;
 }
 
-void register_memory_options(OptionSet &options) {
+uint64_t MemoryService::read_word(uint64_t offset) const {
+  if ((offset & 7) || !contains(offset, 8))
+    throw std::out_of_range("invalid RAM word read at " +
+                            std::to_string(offset));
+  uint64_t data = 0;
+  for (unsigned i = 0; i < 8; ++i)
+    data |= uint64_t{bytes[offset + i]} << (8 * i);
+  return data;
+}
+
+void MemoryService::write_word(uint64_t offset, uint64_t data, uint8_t strobe) {
+  if ((offset & 7) || !contains(offset, 8))
+    throw std::out_of_range("invalid RAM word write at " +
+                            std::to_string(offset));
+  for (unsigned i = 0; i < 8; ++i)
+    if ((strobe >> i) & 1)
+      bytes[offset + i] = static_cast<uint8_t>(data >> (8 * i));
+}
+
+void register_memory_options(OptionSet &options, MemoryConfig &settings) {
   options.add("ram-size", &settings.ram_size,
               "functional RAM size, for example 256MB (default 256MB)");
   options.add("image", &settings.image_path,
               "raw binary loaded at the start of RAM (required)");
 }
-
-MemoryService create_memory() { return MemoryService(settings); }

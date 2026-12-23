@@ -11,17 +11,22 @@
 #include <stdexcept>
 #include <type_traits>
 
+namespace softmem {
+class Instances;
+}
 class MemoryService;
 struct Models;
+struct CycleEvents;
 
 // Bind callbacks before platform reset and keep them bound through teardown.
 class DPIContext {
 public:
-  MemoryService &memory;
-  Models &models;
+  softmem::Instances &lsu;
+  CycleEvents *events = nullptr;
 
-  DPIContext(MemoryService &memory, Models &models)
-      : memory(memory), models(models) {
+  explicit DPIContext(softmem::Instances &lsu, MemoryService *memory = nullptr,
+                      Models *models = nullptr)
+      : lsu(lsu), ram(memory), devices(models) {
     if (active)
       throw std::logic_error("a DPI context is already bound");
     active = this;
@@ -30,6 +35,21 @@ public:
   DPIContext(const DPIContext &) = delete;
   DPIContext &operator=(const DPIContext &) = delete;
 
+  static DPIContext &current() {
+    if (!active)
+      throw std::logic_error("no active DPI context");
+    return *active;
+  }
+  MemoryService &memory() const {
+    if (!ram)
+      throw std::logic_error("DPI memory service unavailable");
+    return *ram;
+  }
+  Models &models() const {
+    if (!devices)
+      throw std::logic_error("DPI models unavailable");
+    return *devices;
+  }
   bool failed() const { return error.load(); }
 
   // Never propagate a C++ exception across the DPI boundary. Return zeroed
@@ -59,6 +79,12 @@ private:
       std::fprintf(stderr, "%s: %s\n", name, reason);
   }
 
+  MemoryService *ram;
+  Models *devices;
   inline static DPIContext *active = nullptr;
   std::atomic<bool> error{false};
 };
+
+struct SimState;
+class Services;
+void bind_dpi(DPIContext &, SimState &, Services &);

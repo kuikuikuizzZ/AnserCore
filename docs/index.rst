@@ -36,3 +36,4 @@ All documentation content is licensed under `CC BY 4.0 <https://creativecommons.
    :hidden:
 
    develop/index.md
+   develop/rtl-sim.md

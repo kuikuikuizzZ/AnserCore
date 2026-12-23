@@ -52,7 +52,6 @@ private:
   std::deque<Checkpoint> children;
 };
 
-void register_lightsss_options(OptionSet &options);
-std::unique_ptr<LightSSSService> create_lightsss();
+void register_lightsss_options(OptionSet &options, LightSSSConfig &settings);
 
 #endif

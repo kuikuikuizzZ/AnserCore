@@ -1,23 +1,18 @@
-/*
- * SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
- *
- * SPDX-License-Identifier: MulanPSL-2.0
- */
+// SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
+// SPDX-License-Identifier: MulanPSL-2.0
 
 #pragma once
-
-#include <memory>
-
-#include "model/dram/dram.hpp"
+#include "model/device/address_map/device_bus.hpp"
+#include "model/icache/refill.hpp"
 #include "model/mmu/mmu.hpp"
-
-inline void register_model_options(OptionSet &options) {
-  register_dram_options(options);
-}
+#include "softmem/instances.hpp"
 
 struct Models {
-  explicit Models(MemoryService &memory) : mmu(memory), dram(create_dram()) {}
-
+  Models(MemoryService &memory, const DRAMConfig &config, softmem::Board board)
+      : mmu(memory), dram(create_dram(config)), devices(board) {}
   SoftMMU mmu;
   std::unique_ptr<DRAMModel> dram;
+  softmem::DeviceBus devices;
+  ICacheRefill refill;
+  softmem::Instances lsu;
 };

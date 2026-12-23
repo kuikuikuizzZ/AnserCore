@@ -28,6 +28,15 @@ bool OptionSet::assign(const RegisteredOption &option,
   case ValueKind::TEXT:
     *static_cast<std::string *>(option.context) = value;
     return true;
+  case ValueKind::WIDE: {
+    uint64_t parsed;
+    auto [end, error] =
+        std::from_chars(value, value + std::strlen(value), parsed);
+    if (error != std::errc{} || *end != '\0')
+      return false;
+    *static_cast<uint64_t *>(option.context) = parsed;
+    return true;
+  }
   case ValueKind::NUMBER: {
     uint32_t parsed;
     auto [end, error] =
@@ -47,6 +56,10 @@ void OptionSet::add(const char *name, bool *value, const char *help,
   items.push_back({name, help ? help : "", short_name, ValueKind::FLAG, value});
 }
 
+void OptionSet::add(const char *name, uint64_t *value, const char *help,
+                    char short_name) {
+  items.push_back({name, help ? help : "", short_name, ValueKind::WIDE, value});
+}
 void OptionSet::add(const char *name, uint32_t *value, const char *help,
                     char short_name) {
   items.push_back(
@@ -103,6 +116,7 @@ ParseStatus OptionSet::parse(int argc, char **argv) {
   }
   long_options.push_back(option{nullptr, 0, nullptr, 0});
 
+  optind = 0;
   int value = -1;
   while ((value = getopt_long(argc, pointers.data(), short_options.c_str(),
                               long_options.data(), nullptr)) != -1) {
@@ -110,14 +124,14 @@ ParseStatus OptionSet::parse(int argc, char **argv) {
     case 'h':
       return ParseStatus::HELP;
     case '?':
-      if (optopt != 0) {
+      if (optopt > 0 && optopt < 256) {
         std::fprintf(stderr, "unknown option: -%c\n", optopt);
       } else {
         std::fprintf(stderr, "unknown option: %s\n", pointers[optind - 1]);
       }
       return ParseStatus::ERROR;
     case ':':
-      if (optopt != 0) {
+      if (optopt > 0 && optopt < 256) {
         std::fprintf(stderr, "option requires a value: -%c\n", optopt);
       } else {
         std::fprintf(stderr, "option requires a value: %s\n",
@@ -125,7 +139,7 @@ ParseStatus OptionSet::parse(int argc, char **argv) {
       }
       return ParseStatus::ERROR;
     default: {
-      const RegisteredOption *matched;
+      const RegisteredOption *matched = nullptr;
       if (value >= 1000) {
         matched = &items[static_cast<size_t>(value - 1000)];
       } else {
@@ -137,6 +151,8 @@ ParseStatus OptionSet::parse(int argc, char **argv) {
         }
       }
 
+      if (!matched)
+        return ParseStatus::ERROR;
       if (!assign(*matched, optarg)) {
         std::fprintf(stderr, "invalid value for --%s\n", matched->name.c_str());
         return ParseStatus::ERROR;
@@ -144,6 +160,10 @@ ParseStatus OptionSet::parse(int argc, char **argv) {
       break;
     }
     }
+  }
+  if (optind != argc) {
+    std::fprintf(stderr, "unexpected argument: %s\n", pointers[optind]);
+    return ParseStatus::ERROR;
   }
   return ParseStatus::OK;
 }

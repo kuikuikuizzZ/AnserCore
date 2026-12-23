@@ -21,8 +21,6 @@
 
 namespace {
 
-LightSSSConfig settings;
-
 uint64_t now_milliseconds() {
   timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
@@ -135,18 +133,11 @@ void LightSSSService::finish(bool error, uint64_t cycle) {
   clear_children();
 }
 
-void register_lightsss_options(OptionSet &options) {
+void register_lightsss_options(OptionSet &options, LightSSSConfig &settings) {
   options.add("lightsss", &settings.enabled,
               "replay the oldest retained checkpoint on error");
   options.add("lightsss-slots", &settings.slots,
               "number of checkpoint processes (default 2)");
   options.add("lightsss-interval", &settings.interval,
               "wall-clock seconds between checkpoints (default 10)");
-}
-
-std::unique_ptr<LightSSSService> create_lightsss() {
-  if (!settings.enabled) {
-    return nullptr;
-  }
-  return std::make_unique<LightSSSService>(settings);
 }
