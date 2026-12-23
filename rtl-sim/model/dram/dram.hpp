@@ -9,8 +9,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 
-class OptionSet;
+struct DRAMConfig {
+  std::string ini_path, output_dir;
+};
 
 class DRAMModel {
 public:
@@ -21,7 +24,7 @@ public:
   virtual bool complete(bool is_write, uint32_t *id) = 0;
 };
 
-void register_dram_options(OptionSet &options);
-std::unique_ptr<DRAMModel> create_dram();
+bool uses_dramsim3();
+std::unique_ptr<DRAMModel> create_dram(const DRAMConfig &);
 
 #endif

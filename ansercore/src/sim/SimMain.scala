@@ -14,11 +14,15 @@ object SimMain extends App {
   val params                 = BundleParams()
   Files.createDirectories(target)
   Files.writeString(target.resolve("softmem_layout.hpp"), SoftMemDpiLayout.header(params))
+  require(args.drop(2).forall(_ == "--no-monitor"), "unexpected simulation option")
+  val monitor                = !args.contains("--no-monitor")
   private def top: RawModule = args.lift(1).getOrElse("AmSimTop") match {
     case "BackendSimTop"         => new BackendSimTop(params)
-    case "FrontendBackendSimTop" => new FrontendBackendSimTop(params)
-    case "AmSimTop"              => new AmSimTop(params)
+    case "FrontendBackendSimTop" => new FrontendBackendSimTop(params, monitor)
+    case "AmSimTop"              => new AmSimTop(params, monitor)
     case name                    => throw new IllegalArgumentException(s"unknown simulation top $name")
   }
+  probe.ProbeModule.reset()
   ChiselStage.emitSystemVerilogFile(top, Array("--target-dir", target.toString))
+  probe.ProbeModule.collect("dut", target.toString)
 }

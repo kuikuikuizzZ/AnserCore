@@ -22,6 +22,10 @@ struct MemoryConfig {
 class MemoryService {
 public:
   explicit MemoryService(const MemoryConfig &config);
+  explicit MemoryService(std::size_t size) : bytes(size) {}
+
+  uint64_t read_word(uint64_t offset) const;
+  void write_word(uint64_t offset, uint64_t data, uint8_t strobe);
 
   // Byte offsets relative to RAM, with no alignment requirement.
   // Return true on success, false for an out-of-range transfer with no copy.
@@ -40,7 +44,6 @@ private:
   uint64_t image_bytes = 0;
 };
 
-void register_memory_options(OptionSet &options);
-MemoryService create_memory();
+void register_memory_options(OptionSet &options, MemoryConfig &settings);
 
 #endif

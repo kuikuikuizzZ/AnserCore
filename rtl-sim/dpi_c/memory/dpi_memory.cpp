@@ -16,27 +16,12 @@
 extern "C" void memory_write(uint64_t offset, uint64_t data,
                              unsigned char strobe) {
   DPIContext::invoke(__func__, [&](DPIContext &dpi) {
-    if (strobe != 0xff) {
-      uint64_t old_data;
-      if (!dpi.memory.read(offset, sizeof(old_data), &old_data))
-        throw std::out_of_range("RAM overrun at " + std::to_string(offset));
-      uint64_t mask = 0;
-      for (unsigned i = 0; i < sizeof(data); ++i) {
-        if (strobe & (1u << i))
-          mask |= 0xffull << (8 * i);
-      }
-      data = (old_data & ~mask) | (data & mask);
-    }
-    if (!dpi.memory.write(offset, sizeof(data), &data))
-      throw std::out_of_range("RAM overrun at " + std::to_string(offset));
+    dpi.memory().write_word(offset, data, strobe);
   });
 }
 
 extern "C" uint64_t memory_read(uint64_t offset) {
   return DPIContext::invoke(__func__, [&](DPIContext &dpi) {
-    uint64_t data;
-    if (!dpi.memory.read(offset, sizeof(data), &data))
-      throw std::out_of_range("RAM overrun at " + std::to_string(offset));
-    return data;
+    return dpi.memory().read_word(offset);
   });
 }

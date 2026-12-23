@@ -80,8 +80,8 @@ mmu_req(uint8_t privilege, uint8_t mpp, uint8_t mprv, uint8_t sum, uint8_t mxr,
     ctx.sum = decode_bit(sum, "sum");
     ctx.mxr = decode_bit(mxr, "mxr");
     ctx.satp = SATP(satp);
-    return dpi.models.mmu.translate({virtual_address, decode_access(kind)},
-                                    ctx);
+    return dpi.models().mmu.translate({virtual_address, decode_access(kind)},
+                                      ctx);
   });
   *page_fault = result.fault == MMUFault::PAGE;
   *access_fault = result.fault == MMUFault::ACCESS;
@@ -119,7 +119,7 @@ extern "C" void pma_req(uint64_t addr, uint8_t length, uint8_t *fetch,
   const auto PMA = DPIContext::invoke(__func__, [&](DPIContext &dpi) {
     if (!length)
       invalid_field("length", length);
-    return dpi.models.mmu.check_pma({addr, length});
+    return dpi.models().mmu.check_pma({addr, length});
   });
   *fetch = PMA.fetch;
   *load = PMA.load;

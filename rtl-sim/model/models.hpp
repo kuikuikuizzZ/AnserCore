@@ -1,13 +1,9 @@
-/*
- * SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
- *
- * SPDX-License-Identifier: MulanPSL-2.0
- */
+// SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
+// SPDX-License-Identifier: MulanPSL-2.0
 
 #pragma once
 
 #include <autoconf.h>
-
 #include <memory>
 
 #ifdef CONFIG_SOFT_BACKEND
@@ -17,11 +13,10 @@
 #include "model/device/plic.hpp"
 #include "model/device/uart.hpp"
 #include "model/dram/dram.hpp"
+#include "model/device/address_map/device_bus.hpp"
+#include "model/icache/refill.hpp"
 #include "model/mmu/mmu.hpp"
-
-inline void register_model_options(OptionSet &options) {
-  register_dram_options(options);
-}
+#include "softmem/instances.hpp"
 
 struct Models {
   explicit Models(MemoryService &memory)
@@ -36,6 +31,8 @@ struct Models {
   Models(const Models &) = delete;
   Models &operator=(const Models &) = delete;
 
+  Models(MemoryService &memory, const DRAMConfig &config, softmem::Board board)
+      : mmu(memory), dram(create_dram(config)), devices(board) {}
   SoftMMU mmu;
   SoftCLINT clint;
   SoftPLIC plic;
@@ -44,4 +41,7 @@ struct Models {
   SoftBackend backend;
 #endif
   std::unique_ptr<DRAMModel> dram;
+  softmem::DeviceBus devices;
+  ICacheRefill refill;
+  softmem::Instances lsu;
 };

@@ -1,27 +1,23 @@
-/*
- * SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
- *
- * SPDX-License-Identifier: MulanPSL-2.0
- */
+// SPDX-FileCopyrightText: 2026 ECOS Team <ecos-all@ict.ac.cn>
+// SPDX-License-Identifier: MulanPSL-2.0
 
 #pragma once
+#include "service/monitor/monitor.hpp"
+#include "service/monitor/trace.hpp"
 
-#include "service/lightsss/lightsss.hpp"
-#include "service/memory/memory.hpp"
+class Services {
+public:
+  explicit Services(SimState &s)
+      : state(s), monitor(create_monitor(s)), trace(s) {}
+  void configure(softmem::Config &cfg);
+  void before_tick();
+  void sample();
+  bool on_posedge();
+  void finish(bool failed);
 
-#include <memory>
-
-class OptionSet;
-
-void register_service_options(OptionSet &options);
-
-struct Services {
-  Services();
-  Services(const Services &) = delete;
-  Services &operator=(const Services &) = delete;
-  Services(Services &&) = delete;
-  Services &operator=(Services &&) = delete;
-
-  MemoryService memory;
-  std::unique_ptr<LightSSSService> lightsss;
+private:
+  SimState &state;
+  std::unique_ptr<RunMonitor> monitor;
+  TraceService trace;
+  size_t printed = 0;
 };

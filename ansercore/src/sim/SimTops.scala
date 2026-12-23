@@ -3,7 +3,7 @@
 
 package ansercore.sim
 
-import ansercore.backend.{Backend, BackendDebugIO, BackendParameters, BackendSimProbe}
+import ansercore.backend.{Backend, BackendParameters}
 import ansercore.backend.Bundles.BundleParams
 import ansercore.backend.exu.ExuModel
 import ansercore.FrontendBackend
@@ -13,60 +13,45 @@ import ansercore.BackendFetchAction
 import chisel3._
 import chisel3.util._
 
-/** Compact, passive probes shared by the two Verilator runners. */
-abstract class SimTop(p: BundleParams) extends Module {
-  val mtip                                                                   = IO(Input(Bool()))
-  val msip                                                                   = IO(Input(Bool()))
-  val retired                                                                = IO(Output(UInt(64.W)))
-  val cause                                                                  = IO(Output(UInt(64.W)))
-  val tval                                                                   = IO(Output(UInt(64.W)))
-  val epc                                                                    = IO(Output(UInt(64.W)))
-  val head                                                                   = IO(Output(UInt(p.robIndexWidth.W)))
-  val occupancy                                                              = IO(Output(UInt(p.robIndexWidth.W)))
-  val pending                                                                = IO(Output(UInt(p.uop.wbCountWidth.W)))
-  val retirePcValid                                                          = IO(Output(Bool()))
-  val retirePc                                                               = IO(Output(UInt(64.W)))
-  val headValid                                                              = IO(Output(Bool()))
-  val headWfi                                                                = IO(Output(Bool()))
-  val recovering                                                             = IO(Output(Bool()))
-  val redirect                                                               = IO(Output(Bool()))
-  val replay                                                                 = IO(Output(Bool()))
-  val fenceI                                                                 = IO(Output(Bool()))
-  val redirectTarget                                                         = IO(Output(UInt(64.W)))
-  val lqFree                                                                 = IO(Output(UInt(8.W)))
-  val sqFree                                                                 = IO(Output(UInt(8.W)))
-  protected def observe(debug: BackendDebugIO, probe: BackendSimProbe): Unit = {
-    val csr = debug.csr.machine
-    retired        := csr.minstret
-    cause          := csr.mcause
-    tval           := csr.mtval
-    epc            := csr.mepc
-    head           := probe.pendingPtr
-    occupancy      := debug.rob.occupancy
-    pending        := debug.rob.head.pendingWB
-    retirePcValid  := probe.retirePcValid
-    retirePc       := probe.retirePc
-    headValid      := debug.rob.head.valid
-    headWfi        := debug.rob.head.isWfi
-    recovering     := debug.rob.recovering
-    redirect       := probe.redirect.valid
-    replay         := redirect && probe.redirect.bits.fetchAction === BackendFetchAction.replayInst
-    redirectTarget := probe.redirect.bits.target << 1
-    fenceI         := probe.fenceI
-    lqFree         := debug.dispatch.lqFreeCount
-    sqFree         := debug.dispatch.sqFreeCount
-  }
-}
-
-/** Directed, single-instruction fetch blocks. Tests provide byte PCs and drive refetch on redirect. */
-class BackendSimTop(p: BundleParams = BundleParams()) extends SimTop(p) {
-  val backend  = Module(new Backend(p, exuModel = ExuModel.Dpi(), enableSimProbe = true))
+/** Directed backend tests control individual fetch slots and inspect combinational feedback. */
+class BackendSimTop(p: BundleParams = BundleParams()) extends Module {
+  val mtip     = IO(Input(Bool()))
+  val msip     = IO(Input(Bool()))
+  val backend  = Module(new Backend(p, exuModel = ExuModel.Dpi()))
   val memBlock = MemModel.SoftMemDpi().instantiate(p).get
   backend.io.mem           <> memBlock.io.mem
   backend.io.platform      := 0.U.asTypeOf(backend.io.platform)
   backend.io.platform.mtip := mtip
   backend.io.platform.msip := msip
-  observe(backend.io.debug, backend.io.simProbe.get)
+
+  val debug          = backend.io.debug
+  val retired        = IO(Output(UInt(64.W)))
+  val cause          = IO(Output(UInt(64.W)))
+  val tval           = IO(Output(UInt(64.W)))
+  val epc            = IO(Output(UInt(64.W)))
+  val head           = IO(Output(UInt(p.robIndexWidth.W)))
+  val occupancy      = IO(Output(UInt(p.robIndexWidth.W)))
+  val pending        = IO(Output(UInt(p.uop.wbCountWidth.W)))
+  val recovering     = IO(Output(Bool()))
+  val redirect       = IO(Output(Bool()))
+  val replay         = IO(Output(Bool()))
+  val redirectTarget = IO(Output(UInt(64.W)))
+  val lqFree         = IO(Output(UInt(8.W)))
+  val sqFree         = IO(Output(UInt(8.W)))
+  retired        := debug.csr.machine.minstret
+  cause          := debug.csr.machine.mcause
+  tval           := debug.csr.machine.mtval
+  epc            := debug.csr.machine.mepc
+  head           := backend.io.mem.commit.pendingPtr.toUInt
+  occupancy      := debug.rob.occupancy
+  pending        := debug.rob.head.pendingWB
+  recovering     := debug.rob.recovering
+  redirect       := backend.io.frontend.redirect.valid
+  replay         := redirect && backend.io.frontend.redirect.bits.fetchAction === BackendFetchAction.replayInst
+  redirectTarget := backend.io.frontend.redirect.bits.target << 1
+  lqFree         := debug.dispatch.lqFreeCount
+  sqFree         := debug.dispatch.sqFreeCount
+
   val valid       = IO(Input(Bool()))
   val ready       = IO(Output(Bool()))
   val instruction = IO(Input(UInt(32.W)))
@@ -99,14 +84,21 @@ class BackendSimTop(p: BundleParams = BundleParams()) extends SimTop(p) {
 }
 
 /** Real frontend, backend and LSU with selectable simulator ITLB service and one external ICache port. */
-class FrontendBackendSimTop(p: BundleParams = BundleParams()) extends SimTop(p) {
+class FrontendBackendSimTop(p: BundleParams = BundleParams(), monitor: Boolean = true) extends Module {
+  val mtip = IO(Input(Bool()))
+  val msip = IO(Input(Bool()))
   val core = Module(
-    new FrontendBackend(p, exuModel = ExuModel.Dpi(), memModel = MemModel.SoftMemDpi(), enableSimProbe = true)
+    new FrontendBackend(
+      p,
+      exuModel      = ExuModel.Dpi(),
+      memModel      = MemModel.SoftMemDpi(),
+      enableMonitor = monitor,
+      enableSoftMmu = true,
+    )
   )
   core.io.platform := 0.U.asTypeOf(core.io.platform)
   core.io.platform.mtip := mtip
   core.io.platform.msip := msip
-  observe(core.io.debug, core.io.simProbe.get)
   val resetVector         = IO(Input(UInt(BackendParameters.pcWidth.W)))
   val ramBase             = IO(Input(UInt(64.W)))
   val ramSize             = IO(Input(UInt(64.W)))
@@ -134,7 +126,7 @@ class FrontendBackendSimTop(p: BundleParams = BundleParams()) extends SimTop(p) 
   mmu.itlb.resp.accessFault := externalItlb && itlbRespAccessFault
   itlbReqValid              := mmu.itlb.req.valid
   itlbReqVpn                := mmu.itlb.req.bits.vpn
-  val context = core.io.simProbe.get.mmuContext
+  val context = core.io.mmuContext.get
   mmuSatp                 := context.satp
   mmuPrivilege            := context.privilege
   mmuMstatus              := context.mstatus
