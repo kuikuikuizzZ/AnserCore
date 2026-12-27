@@ -17,17 +17,19 @@ abstract class SchedulerBase[I <: SchedulerIO](
   val params: BundleParams = BundleParams(),
   val schd:   SchedulerParams,
   ioGen:      => I,
+  earlyFlush: Boolean,
 ) extends Module {
   import Scheduler.DispatchPort
 
   schd.validate(params)
   // Construct concrete IO during base construction rather than reading an uninitialized overridden subclass val.
   final val io: I = IO(ioGen)
+  val nextFlush   = Option.when(earlyFlush)(IO(Input(Valid(new ansercore.backend.rename.RenameRedirect(params)))))
 
   val nExu = IssueParams.nExu
 
   protected val iqs: Seq[IssueQueue] =
-    schd.iqs.map(p => Module(new IssueQueue(params, p)))
+    schd.iqs.map(p => Module(new IssueQueue(params, p, earlyFlush)))
 
   io.perf.zip(iqs).foreach { case (out, iq) => out := iq.io.perf }
 
@@ -56,6 +58,7 @@ abstract class SchedulerBase[I <: SchedulerIO](
   private val deqPortOffsets = schd.iqs.scanLeft(0)(_ + _.numDeq)
   require(deqPortOffsets.last == schd.numDeqPorts, "dequeue port accounting mismatch")
   schd.iqs.zip(iqs).zip(deqPortOffsets.init).foreach { case ((iqParams, iq), deqBase) =>
+    iq.nextFlush.foreach(_ := nextFlush.get)
     iq.io.flush        := io.flush
     iq.io.ldCancel     := io.ldCancel
     iq.io.data0Cancel  := io.fromDataPath.data0Cancel
@@ -73,6 +76,7 @@ abstract class SchedulerBase[I <: SchedulerIO](
 
       io.wbBusyTableWrite(exu.exuIdx) := iq.io.wbBusyTableWrite(d)
 
+      io.hints(deqPortIdx)     := iq.io.hints(d)
       io.deq(deqPortIdx).valid := iq.io.deq(d).valid
       io.deq(deqPortIdx).bits  := iq.io.deq(d).bits
       iq.io.deq(d).ready       := io.deq(deqPortIdx).ready
@@ -98,9 +102,10 @@ abstract class SchedulerBase[I <: SchedulerIO](
 
 /** Arithmetic Scheduler with bulk-connected direct Dispatch ports. */
 final class SchedulerArith(
-  params: BundleParams = BundleParams(),
-  schd:   SchedulerParams,
-) extends SchedulerBase[SchedulerIO](params, schd, new SchedulerIO(params, schd)) {
+  params:     BundleParams = BundleParams(),
+  schd:       SchedulerParams,
+  earlyFlush: Boolean      = false,
+) extends SchedulerBase[SchedulerIO](params, schd, new SchedulerIO(params, schd), earlyFlush) {
   require(
     schd.schdType == IntScheduler || schd.schdType == FpScheduler,
     "arithmetic scheduler requires IntScheduler or FpScheduler parameters",
@@ -111,9 +116,10 @@ final class SchedulerArith(
 
 /** Memory Scheduler with LSU feedback, early load wakeup and atomic STA0-to-STD0 dispatch. */
 final class SchedulerMem(
-  params: BundleParams = BundleParams(),
-  schd:   SchedulerParams,
-) extends SchedulerBase[SchedulerMemIO](params, schd, new SchedulerMemIO(params, schd)) {
+  params:     BundleParams = BundleParams(),
+  schd:       SchedulerParams,
+  earlyFlush: Boolean      = false,
+) extends SchedulerBase[SchedulerMemIO](params, schd, new SchedulerMemIO(params, schd), earlyFlush) {
   require(schd.schdType == MemScheduler, "memory scheduler requires MemScheduler parameters")
   require(params.loadPipelineWidth == IssueParams.loadExus.size)
 
@@ -128,8 +134,9 @@ final class SchedulerMem(
   }
 
   for ((exu, lane) <- IssueParams.loadExus.zipWithIndex) {
-    val pipe = Module(new LoadWakeupPipe(params))
-    pipe.io.in               := io.loadWakeup(lane)
+    val pipe = Module(new LoadWakeupPipe(params, earlyFlush))
+    pipe.nextFlush.foreach(_ := nextFlush.get)
+    pipe.io.in := io.loadWakeup(lane)
     pipe.io.flush            := io.flush
     io.wakeupOut(exu.exuIdx) := pipe.io.out
   }

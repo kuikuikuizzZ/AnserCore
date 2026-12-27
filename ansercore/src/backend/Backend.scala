@@ -151,17 +151,18 @@ class Backend(
   ctrlBlock.io.enqRob.isEmpty              := rob.io.enq.isEmpty
 
   // ---- Issue / DataPath ----
-  val intSchd  = Module(new SchedulerArith(params, IssueParams.intScheduler))
-  val fpSchd   = Module(new SchedulerArith(params, IssueParams.fpScheduler))
-  val memSchd  = Module(new SchedulerMem(params, IssueParams.memScheduler))
-  val dataPath = Module(new DataPath(params))
+  val intSchd  = Module(new SchedulerArith(params, IssueParams.intScheduler, earlyFlush = true))
+  val fpSchd   = Module(new SchedulerArith(params, IssueParams.fpScheduler, earlyFlush = true))
+  val memSchd  = Module(new SchedulerMem(params, IssueParams.memScheduler, earlyFlush = true))
+  val dataPath = Module(new DataPath(params, predecoded = true))
   val bypass   = Module(new BypassNetwork(params))
   val exuBlock = Module(new ExuBlock(params, exuModel, externalControl = true))
   exuBlock.io.fetchMode := fetchMode
   val wbDp = Module(new WbDataPath(params))
 
   val maintenance = Module(new AnsMaintenanceAdapter(params))
-  maintenance.io.head       := rob.io.nonSpecHead
+  maintenance.io.head.bits  := rob.io.nonSpecHead.bits
+  maintenance.io.head.valid := rob.io.maintenanceHeadReady
   io.mem.maintenanceRequest <> maintenance.io.request
   maintenance.io.response   <> io.mem.maintenanceResponse
   val control = exuBlock.io.control
@@ -173,6 +174,9 @@ class Backend(
   maintenance.io.in.bits.robUopIdx       := control.bits.robUopIdx
   maintenance.io.in.bits.op.get          := control.bits.op.get
   maintenance.io.in.bits.controlBody.get := control.bits.controlBody.get
+  when(maintenance.io.in.valid && control.bits.robIdx === rob.io.nonSpecHead.bits) {
+    assert(rob.io.maintenanceHeadReady === rob.io.nonSpecHead.valid, "maintenance depended on a fresh admission")
+  }
   control.ready                          := Mux(isCsr, csr.io.exec.ready, maintenance.io.in.ready)
   exuBlock.io.controlResult.valid        := csr.io.result.valid || maintenance.io.result.valid
   exuBlock.io.controlResult.bits         := Mux(csr.io.result.valid, csr.io.result.bits, maintenance.io.result.bits)
@@ -181,9 +185,9 @@ class Backend(
   assert(!(csr.io.result.valid && maintenance.io.result.valid))
 
   // Retain only the identity of an accepted FENCE.I until its retirement redirect.
-  val fencePending = RegInit(false.B)
-  val fenceRetired = RegInit(false.B)
-  val fenceOwner   = Reg(UInt(params.robIndexWidth.W))
+  val fencePending   = RegInit(false.B)
+  val fenceRetired   = RegInit(false.B)
+  val fenceOwner     = Reg(UInt(params.robIndexWidth.W))
   when(maintenance.io.request.fire && maintenance.io.request.bits.op.get === FenceOpType.fenceI) {
     assert(!fencePending, "only one FENCE.I transaction may be outstanding")
     fencePending := true.B
@@ -193,18 +197,17 @@ class Backend(
   when(maintenance.io.result.fire && maintenance.io.result.bits.exceptionBits.orR) {
     fencePending := false.B
   }
-  for (lane <- 0 until params.commitWidth) {
-    when(
-      fencePending && rob.io.commits.commitValid(lane) &&
-        (rob.io.commits.base + lane.U)(params.robIndexWidth - 1, 0) === fenceOwner
-    ) {
-      fenceRetired := true.B
-    }
-  }
+  // Compare every possible retirement position before the commit mask arrives.
+  val fencePositions = VecInit((0 until params.commitWidth).map { lane =>
+    (rob.io.commits.base +% lane.U) === fenceOwner
+  })
+  val retiresFence   = (fencePositions.asUInt & rob.io.commits.commitValid.asUInt).orR
+  when(fencePending && retiresFence)(fenceRetired := true.B)
   io.frontend.fencei := fencePending && fenceRetired && ctrlBlock.io.frontendRedirect.valid &&
     !ctrlBlock.io.frontendRedirect.bits.mispredict
   when(
-    io.frontend.fencei || (fencePending && !fenceRetired && IssueUtils.needFlush(fenceOwner, ctrlBlock.io.redirectOut))
+    io.frontend.fencei || (fencePending && !fenceRetired && IssueUtils
+      .flushByIndex(fenceOwner, ctrlBlock.io.redirectOut))
   ) {
     fencePending := false.B
     fenceRetired := false.B
@@ -227,6 +230,17 @@ class Backend(
     memSchd.io -> IssueParams.memScheduler,
   )
 
+  // A pending precise boundary suppresses the branch grant. Compare
+  // the candidate tag before either final grant arrives. The hint never
+  // drives recovery or changes the selected redirect.
+  val nextFlush = Wire(Valid(new RenameRedirect(params)))
+  nextFlush.valid            := ctrlBlock.io.robFlushAccepted || ctrlBlock.io.branchAccepted.head
+  nextFlush.bits.robIdx      := Mux(rob.io.flushOut.valid, rob.io.flushOut.bits.robIdx, wbDp.io.redirect.bits.robIdx)
+  nextFlush.bits.flushItself := rob.io.flushOut.valid && rob.io.flushOut.bits.flushItself
+  when(rob.io.flushOut.valid) {
+    assert(ctrlBlock.io.robFlushAccepted, "a precise boundary must own the next redirect")
+  }
+  Seq(intSchd.nextFlush, fpSchd.nextFlush, memSchd.nextFlush).foreach(_.get := nextFlush)
   val issueFlush = ctrlBlock.io.redirectOut
   // first/second encode dependency age; the current contract cancels speculative data at second.
   val loadCancel = io.mem.loadCancel
@@ -283,12 +297,17 @@ class Backend(
     wakeupRaw(e).valid := w.valid
     wakeupRaw(e).bits  := w.bits
   }
-  val wakeupGated = Wire(Vec(IssueParams.nExu, Valid(new IqWakeUp(params))))
-  for (e <- 0 until IssueParams.nExu) {
-    wakeupGated(e).valid := wakeupRaw(e).valid && !IssueUtils.needFlush(wakeupRaw(e).bits.robIdx, issueFlush)
-    wakeupGated(e).bits  := wakeupRaw(e).bits
+  // Both MultiWakeupQueue and the separate LoadWakeupPipe check their
+  // output register against this redirect before broadcast.
+  val wakeupBus   = wakeupRaw
+  for ((w, e) <- wakeupBus.zipWithIndex) {
+    if (!IssueParams.zeroLatencySources.contains(e)) {
+      assert(!w.valid || !w.bits.is0Lat, "nonzero producer emitted an immediate wakeup")
+    }
+    when(w.valid) {
+      assert(!IssueUtils.flushByIndex(w.bits.robIdx, issueFlush), "flushed producer reached the wakeup bus")
+    }
   }
-  val wakeupBus   = wakeupGated
   for ((schedulerIO, _) <- schedulerPorts) {
     schedulerIO.wakeupIn := wakeupBus
   }
@@ -361,8 +380,14 @@ class Backend(
   // ---- Scheduler <-> DataPath ----
   for ((schedulerIO, sp) <- schedulerPorts) {
     schedulerIO.fromDataPath    := dataPath.io.toIq
+    // Only a latency-zero notification reaches a consumer in Data0.
+    // The producing IQ still receives every response, regardless of latency.
+    for (e <- 0 until IssueParams.nExu if !IssueParams.zeroLatencySources.contains(e)) {
+      schedulerIO.fromDataPath.data0Cancel(e) := false.B
+    }
     schedulerIO.wbBusyTableRead := 0.U.asTypeOf(schedulerIO.wbBusyTableRead)
     sp.deqExuIdx.zipWithIndex.foreach { case (e, k) =>
+      dataPath.io.hints.get(e)        := schedulerIO.hints(k)
       dataPath.io.fromIQ(e).valid     := schedulerIO.deq(k).valid
       dataPath.io.fromIQ(e).bits      := schedulerIO.deq(k).bits
       schedulerIO.deq(k).ready        := dataPath.io.fromIQ(e).ready
@@ -417,9 +442,10 @@ class Backend(
   }
 
   // ---- EXU -> WbDataPath ----
-  wbDp.io.fromExu          := exuBlock.io.out
-  dataPath.io.intWriteBack := wbDp.io.toIntRf
-  dataPath.io.fpWriteBack  := wbDp.io.toFpRf
+  wbDp.io.fromExu           := exuBlock.io.out
+  dataPath.io.intSelect.get := wbDp.io.intSelect
+  dataPath.io.intWriteBack  := wbDp.io.toIntRf
+  dataPath.io.fpWriteBack   := wbDp.io.toFpRf
 
   pcService.io.read <> dataPath.io.pcRead
   pcService.io.bju  <> dataPath.io.bjuPcRead

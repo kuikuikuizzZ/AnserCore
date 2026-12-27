@@ -75,7 +75,10 @@ class Rename(val params: BundleParams = BundleParams()) extends Module {
   // The broadcast cancels speculative work. Only the subsequent ROB pulse installs a base.
   val cancelRecovery = io.redirect.valid
   val restored       = Seq(ratManager.io.restoreDone, intFreeList.io.restoreDone, fpFreeList.io.restoreDone)
-  io.restoreDone    := restored.reduce(_ && _)
+  // All clients installed their bases on the previous edge. Apply
+  // the common cancellation once, in parallel with the four acknowledgements.
+  io.restoreDone    := !cancelRecovery && ratManager.io.installed && intFreeList.io.installed && fpFreeList.io.installed
+  assert(io.restoreDone === restored.reduce(_ && _), "restore acknowledgement lost a client")
   assert(restored.reduce(_ || _) === io.restoreDone, "RAT and free-list restores must complete together")
   io.commitSafeNext := ratManager.io.commitSafeNext
   io.replaySafeNext := ratManager.io.replaySafeNext &&
@@ -129,13 +132,16 @@ class Rename(val params: BundleParams = BundleParams()) extends Module {
   val validCount               = PopCount((0 until width).map(needRob(_)))
 
   // Rename allocates robIdx one cycle ahead of ROB so snapshots can record CFI identities.
-  val robIdxHead          = RegInit(0.U(robWidth.W))
-  val lastCycleMispredict = RegNext(io.redirect.valid && !io.redirect.bits.flushItself, false.B)
-  val robIdxHeadNext      = Mux(
+  val robIdxHead                        = RegInit(0.U(robWidth.W))
+  val lastCycleMispredict               = RegNext(io.redirect.valid && !io.redirect.bits.flushItself, false.B)
+  val heads                             = (0 to width).map(n => robIdxHead +% n.U)
+  val stepOH                            = UIntToOH(validCount, width + 1)
+  def selectHead(f: UInt => UInt): UInt = Mux(
     io.redirect.valid,
-    io.redirect.bits.robIdx,
-    Mux(lastCycleMispredict, robIdxHead +% 1.U, Mux(canOut, robIdxHead +% validCount, robIdxHead)),
+    f(io.redirect.bits.robIdx),
+    Mux(lastCycleMispredict, f(heads(1)), Mux(canOut, Mux1H(stepOH, heads.map(f)), f(robIdxHead))),
   )
+  val robIdxHeadNext                    = selectHead(identity)
   robIdxHead := robIdxHeadNext
 
   // Per-lane destination-register classification.
@@ -230,18 +236,18 @@ class Rename(val params: BundleParams = BundleParams()) extends Module {
   // Snapshot generation.
   // Generate for a new group when sufficiently spaced from the last snapshot, with capacity and no generation last cycle.
   val snapshot    = Wire(Vec(width, Bool()))
-  val genSnapshot = (0 until width).map(i => io.out(i).fire && snapshot(i)).reduce(_ || _)
+  val genSnapshot = (0 until width).map(i => io.out(i).fire && io.in(i).ready && snapshot(i)).reduce(_ || _)
   io.snapshotCreated.valid       := genSnapshot
   io.snapshotCreated.bits.slot   := intFreeList.io.snapshotEnqIndex
   io.snapshotCreated.bits.robPtr := RobPtr.fromUInt(robIdxHead, RobParams.from(params))
-  val lastCycleCreateSnpt = RegNext(genSnapshot && !io.snptIsFull, false.B)
-  val sameSnptDistance    = (rabCommitWidth * 4).U
-  val notInSameSnpt       = RegNext(
-    !io.lastSnapshot.valid || ((robIdxHeadNext - io.lastSnapshot.bits.robPtr.toUInt) >= sameSnptDistance),
-    false.B,
-  )
+  val lastCycleCreateSnpt         = RegNext(genSnapshot && !io.snptIsFull, false.B)
+  val sameSnptDistance            = (rabCommitWidth * 4).U
+  def farEnough(head: UInt): Bool = (head - io.lastSnapshot.bits.robPtr.toUInt) >= sameSnptDistance
+  val spaced                      = selectHead(farEnough).asBool
+  val notInSameSnpt               = RegNext(!io.lastSnapshot.valid || spaced, false.B)
+  assert(spaced === farEnough(robIdxHeadNext), "snapshot spacing lost the accepted ROB step")
   // Require snapshot capacity so ROB cannot record a snapshot that was never enqueued.
-  val allowSnpt           = notInSameSnpt && !lastCycleCreateSnpt && !io.snptIsFull
+  val allowSnpt                   = notInSameSnpt && !lastCycleCreateSnpt && !io.snptIsFull
 
   // Assemble output DynInst.
   for (i <- 0 until width) {
@@ -273,7 +279,7 @@ class Rename(val params: BundleParams = BundleParams()) extends Module {
     uops(i).snapshotFirst     := genSnapshot && !VecInit(io.in.take(i).map(_.valid) :+ false.B).asUInt.orR
     uops(i).snapshotSlot      := intFreeList.io.snapshotEnqIndex
     uops(i).eliminatedMove    := isMove(i)
-    snapshot(i)               := allowSnpt && FuType.isControlFlow(io.in(i).bits.fuType) && io.in(i).fire
+    snapshot(i)               := allowSnpt && FuType.isControlFlow(io.in(i).bits.fuType) && io.in(i).valid
   }
 
   // FreeList snapshots headPtr in T0; RAT snapshots spec_table one cycle later, as in Kunminghu.

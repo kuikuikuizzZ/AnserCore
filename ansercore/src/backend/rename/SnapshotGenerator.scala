@@ -64,5 +64,13 @@ class SnapshotGenerator[T <: Data](dataType: T) extends Module {
   }
   valids := nextValids
   deqPtr := nextDeq
-  enqPtr := Mux(io.flushVec.asUInt.orR, nextDeq + PopCount(nextValids), Mux(enqueue, enqPtr + 1.U, enqPtr))
+  // Prepare both truncation tails before the late admission grant arrives.
+  val survivors  = valids.indices.map(i => valids(i) && !(dequeue && deqPtr.value === i.U) && !io.flushVec(i))
+  val tail       = nextDeq + PopCount(survivors)
+  val addsEntry  = !io.flushVec(enqPtr.value) && !VecInit(survivors)(enqPtr.value)
+  val truncated  = Mux(enqueue && addsEntry, tail.next, tail)
+  enqPtr := Mux(io.flushVec.asUInt.orR, truncated, Mux(enqueue, enqPtr.next, enqPtr))
+  when(io.flushVec.asUInt.orR) {
+    assert(truncated === (nextDeq + PopCount(nextValids)), "snapshot truncation lost an accepted entry")
+  }
 }

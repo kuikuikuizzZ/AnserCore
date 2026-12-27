@@ -32,6 +32,7 @@ object FreeListPtr {
 class FreeListIO(val params: BundleParams, val size: Int) extends Bundle {
   val redirect       = Input(Bool())
   val cancelRecovery = Input(Bool())
+  val installed      = Output(Bool())
   val restoreDone    = Output(Bool())
   val replaySafeNext = Output(Bool())
   val replayIdle     = Output(Bool())
@@ -95,20 +96,27 @@ abstract class BaseFreeList(val size: Int, val physicalRegs: Int, params: Bundle
   // Redirect/snapshot recovery reaches headPtr after two cycles, matching Kunminghu.
   val restorePending    = RegNext(io.redirect && !io.cancelRecovery, false.B)
   val lastCycleRedirect = RegNext(restorePending && !io.cancelRecovery, false.B) && !io.cancelRecovery
-  io.restoreDone := RegNext(lastCycleRedirect, false.B) && !io.cancelRecovery
+  io.installed   := RegNext(lastCycleRedirect, false.B)
+  io.restoreDone := io.installed && !io.cancelRecovery
   val lastCycleSnpt = RegNext(RegNext(io.snpt, 0.U.asTypeOf(io.snpt)))
 
-  val walkCount           = PopCount(io.walkReq)
-  val redirectedHeadPtr   = Mux(
-    lastCycleSnpt.useSnpt,
-    lastCycleSnapshot + walkCount,
-    archHeadPtr + walkCount,
-  )
-  val redirectedHeadPtrOH = Mux(
-    lastCycleSnpt.useSnpt,
-    (lastCycleSnapshot + walkCount).toOH,
-    (archHeadPtr + walkCount).toOH,
-  )
+  // Compute the two rotations independently of the final walk grant.
+  private def countOH(bits: Vec[Bool]): UInt                = {
+    val atLeast = true.B +: (1 to width).map(i => PopCount.atLeast(i, bits)) :+ false.B
+    VecInit((0 to width).map(i => atLeast(i) && !atLeast(i + 1))).asUInt
+  }
+  val walkOH                                                = countOH(io.walkReq)
+  val allocOH                                               = countOH(io.allocateReq)
+  val stepOH                                                = Mux(io.walk, walkOH, allocOH)
+  val walkCount                                             = PopCount(io.walkReq)
+  // Prepare all legal advances in parallel. Keep the non-power-of-two wrap
+  // in FreeListPtr and rotate a decoded base only once per candidate.
+  def advanced(base: FreeListPtr, count: UInt): FreeListPtr =
+    Mux1H(UIntToOH(Cat(0.U(1.W), count), width + 1), (0 to width).map(i => base + i.U))
+  val restoreBase                                           = Mux(lastCycleSnpt.useSnpt, lastCycleSnapshot, archHeadPtr)
+  val redirectedHeadPtr                                     = advanced(restoreBase, walkCount)
+  val restoreOH                                             = Mux(lastCycleSnpt.useSnpt, lastCycleSnapshot.toOH, archHeadPtr.toOH)
+  val redirectedHeadPtrOH                                   = Mux1H(walkOH, (0 to width).map(n => BitUtils.rotateLeftOH(restoreOH, n, size)))
 
   // Allocate candidates according to the number of preceding allocations.
   val indexWidth       = log2Ceil(width + 1)
@@ -121,7 +129,7 @@ abstract class BaseFreeList(val size: Int, val physicalRegs: Int, params: Bundle
 
   // Advance the architectural head as required at commit.
   val archAlloc = (0 until rabCommitWidth).map(i => io.commit.commitValid(i) && archAllocates(io.commit.info(i)))
-  archHeadPtr := Mux(io.commit.isCommit, archHeadPtr + PopCount(archAlloc), archHeadPtr)
+  archHeadPtr := Mux(io.commit.isCommit, advanced(archHeadPtr, PopCount(archAlloc)), archHeadPtr)
 
   // Advance the speculative head for normal allocation or walk recovery.
   val walkAlloc   = io.walk && io.doAllocate
@@ -129,40 +137,36 @@ abstract class BaseFreeList(val size: Int, val physicalRegs: Int, params: Bundle
   val doAllocate  = walkAlloc || normalAlloc
   val numAllocate = Wire(UInt(indexWidth.W))
   numAllocate := Mux(io.walk, PopCount(io.walkReq), PopCount(io.allocateReq))
-  val headPtrAllocate   = Mux(lastCycleRedirect, redirectedHeadPtr, headPtr + numAllocate)
-  val headPtrOHAllocate = Mux(lastCycleRedirect, redirectedHeadPtrOH, headPtrOHVec(numAllocate))
+  val headPtrAllocate   = Mux(lastCycleRedirect, redirectedHeadPtr, Mux1H(stepOH, (0 to width).map(i => headPtr + i.U)))
+  val headPtrOHAllocate = Mux(lastCycleRedirect, redirectedHeadPtrOH, Mux1H(stepOH, headPtrOHVec))
   val realDoAllocate    = lastCycleRedirect || (!io.cancelRecovery && !io.redirect && doAllocate)
+  assert(headPtrOH === headPtr.toOH, "free-list allocation mask disagrees with the head")
   headPtr   := Mux(realDoAllocate, headPtrAllocate, headPtr)
   headPtrOH := Mux(realDoAllocate, headPtrOHAllocate, headPtrOH)
 
   // Reclaim physical registers into the free list and advance the tail.
   val lastTailPtr = RegInit(FreeListPtr(size, tailPtrInit._1, tailPtrInit._2))
   val tailPtr     = Wire(new FreeListPtr(size))
-  tailPtr           := lastTailPtr + PopCount(io.freeReq)
+  tailPtr           := advanced(lastTailPtr, PopCount(io.freeReq))
   for (i <- 0 until rabCommitWidth) {
     val offset = if (i == 0) 0.U else PopCount(io.freeReq.take(i))
     when(io.freeReq(i)) {
-      freeList((lastTailPtr + offset).value) := io.freePhyReg(i)
+      freeList(advanced(lastTailPtr, offset).value) := io.freePhyReg(i)
     }
   }
   lastTailPtr       := tailPtr
   io.debugFreeCount := CircularQueuePtrHelper.distanceBetween(tailPtr, headPtr)
 
   // Register the free count before using it for allocation permission to shorten the path.
-  val freeRegCnt = Mux(
-    walkAlloc && !lastCycleRedirect,
-    CircularQueuePtrHelper.distanceBetween(tailPtr, headPtr) - PopCount(io.walkReq),
-    Mux(
-      normalAlloc,
-      CircularQueuePtrHelper.distanceBetween(tailPtr, headPtr) - PopCount(io.allocateReq),
-      CircularQueuePtrHelper.distanceBetween(tailPtr, headPtr),
-    ),
-  )
-  io.canAllocate    := RegNext(freeRegCnt >= width.U, false.B)
+  val available  = CircularQueuePtrHelper.distanceBetween(tailPtr, headPtr)
+  val room       = (0 to width).map(n => available >= (width + n).U)
+  assert(stepOH === UIntToOH(numAllocate, width + 1), "free-list allocation count mismatch")
+  val canAdvance = Mux1H(stepOH, room)
+  io.canAllocate    := RegNext(Mux((walkAlloc && !lastCycleRedirect) || normalAlloc, canAdvance, room.head), false.B)
   // With the head stable this edge also refreshes canAllocate, even for an empty replay.
   io.replaySafeNext := !io.cancelRecovery && !io.redirect && !restorePending && !realDoAllocate
   // During recovery doAllocate is the raw RAB request, independent of the restore pulse.
-  io.replayIdle     := !restorePending && !lastCycleRedirect && !io.doAllocate
+  io.replayIdle     := !restorePending && !lastCycleRedirect && !io.walk
 
   for (i <- 0 until rabCommitWidth) {
     when(io.freeReq(i)) {

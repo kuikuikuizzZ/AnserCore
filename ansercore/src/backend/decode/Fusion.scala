@@ -217,6 +217,7 @@ class FusionDecoder(val params: BundleParams = BundleParams()) extends Module {
     val hit          = VecInit(rules.map(_.isValid))
     val hitReg       = RegInit(VecInit(Seq.fill(rules.size)(false.B)))
     val validReg     = RegInit(false.B)
+    val safeReg      = RegInit(false.B)
     val enabledReg   = RegInit(false.B)
     val notHintReg   = RegInit(false.B)
     val muxSourceReg = RegInit(0.U(params.logicalRegWidth.W))
@@ -226,20 +227,24 @@ class FusionDecoder(val params: BundleParams = BundleParams()) extends Module {
       when(pairEligible) {
         assert(PopCount(hit) <= 1.U, "overlapping Decode fusion rules")
       }
-      hitReg       := Mux(pairEligible, hit, 0.U.asTypeOf(hit))
-      validReg     := pairEligible
+      hitReg       := hit
+      validReg     := pairValid
+      safeReg      := safe
       enabledReg   := !io.disableFusion
       notHintReg   := pair.map(_.bits.instr(11, 7) =/= 0.U).reduce(_ && _)
       destToRs1Reg := rules.head.destToRs1
       muxSourceReg := rules.head.lsrc2MuxResult
     }
 
-    out.valid := validReg && enabledReg && notHintReg && !io.clear(index) && hitReg.asUInt.orR
+    out.valid := validReg && safeReg && enabledReg && notHintReg && !io.clear(index) && hitReg.asUInt.orR
 
     def connectReplacement(field: FusionDecodeReplace => Valid[UInt], values: Seq[Option[Int]]): Unit = {
-      val candidates = hitReg.zip(values).collect { case (hitBit, Some(value)) => hitBit -> value }
+      val candidates = values.flatten.distinct.map { value =>
+        val matches = hitReg.zip(values).collect { case (flag, Some(`value`)) => flag }
+        matches.reduce(_ || _) -> value
+      }
       field(out.bits).valid := false.B
-      field(out.bits).bits  := 0.U
+      field(out.bits).bits := 0.U
       if (candidates.nonEmpty) {
         field(out.bits).valid := out.valid && candidates.map(_._1).reduce(_ || _)
         field(out.bits).bits  := Mux1H(candidates.map(_._1), candidates.map(_._2.U))

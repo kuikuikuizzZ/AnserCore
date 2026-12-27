@@ -17,11 +17,12 @@ import ansercore.backend.issue.{IssueParams, IssueUtils}
 import ansercore.backend.rename.{RenameParams, RenameRedirect}
 
 class DataPath(
-  val params:    BundleParams = BundleParams(),
-  val prfConfig: PrfConfig    = PrfConfig(),
+  val params:     BundleParams = BundleParams(),
+  val prfConfig:  PrfConfig    = PrfConfig(),
+  val predecoded: Boolean      = false,
 ) extends Module {
   IssueParams.validate(params)
-  val io = IO(new DataPathIO(params))
+  val io = IO(new DataPathIO(params, predecoded))
 
   val nExu   = IssueParams.nExu
   val numSrc = params.numSrc
@@ -32,14 +33,17 @@ class DataPath(
   val intRf = Module(
     new RegFile(
       RegFileParams(
-        numEntries    = RenameParams.intPhyRegs,
-        dataWidth     = params.xlen,
-        addrWidth     = params.physicalRegWidth,
-        numRead       = IssueParams.nIntRd,
-        numWrite      = IssueParams.nIntWb,
-        numAddrBanks  = prfConfig.intAddrBanks,
-        numDataSplits = prfConfig.intDataSplits,
-        hasZero       = true,
+        numEntries     = RenameParams.intPhyRegs,
+        dataWidth      = params.xlen,
+        addrWidth      = params.physicalRegWidth,
+        numRead        = IssueParams.nIntRd,
+        numWrite       = IssueParams.nIntWb,
+        numAddrBanks   = prfConfig.intAddrBanks,
+        numDataSplits  = prfConfig.intDataSplits,
+        hasZero        = true,
+        captureBanks   = true,
+        predecodeRead  = true,
+        predecodeWrite = predecoded && prfConfig.intAddrBanks == RegFileSelection.intBanks,
       )
     )
   )
@@ -54,11 +58,13 @@ class DataPath(
         numAddrBanks  = prfConfig.fpAddrBanks,
         numDataSplits = prfConfig.fpDataSplits,
         hasZero       = false,
+        predecodeRead = true,
       )
     )
   )
 
   for (k <- 0 until IssueParams.nIntWb) {
+    intRf.io.write(k).selection.foreach(_ := io.intSelect.get(k))
     intRf.io.write(k).wen  := io.intWriteBack(k).wen
     intRf.io.write(k).addr := io.intWriteBack(k).addr
     intRf.io.write(k).data := io.intWriteBack(k).data
@@ -112,6 +118,7 @@ class DataPath(
       nExu,
       numSrc,
       params.physicalRegWidth,
+      Some(intRf.p),
     )
   )
   val fpArb  = Module(
@@ -121,11 +128,13 @@ class DataPath(
       nExu,
       numSrc,
       params.physicalRegWidth,
+      Some(fpRf.p),
     )
   )
 
   private val retryPriority =
-    if (params.enableReadRetryPriority) Some(Module(new ReadRetryPriority(params, nExu))) else None
+    if (params.enableReadRetryPriority) Some(Module(new ReadRetryPriority(params, nExu, filtered = predecoded)))
+    else None
   private val boostExuOH    = retryPriority.map(_.io.boostExuOH).getOrElse(0.U(nExu.W))
   intArb.io.boostExuOH := boostExuOH
   fpArb.io.boostExuOH  := boostExuOH
@@ -150,13 +159,15 @@ class DataPath(
   val fpRfRaddr  = fpArb.io.portAddr
 
   for (p <- 0 until IssueParams.nIntRd) {
-    intRf.io.read(p).addr := intRfRaddr(p)
+    intRf.io.read(p).selection.get := intArb.io.selection.get(p)
+    intRf.io.read(p).addr          := intRfRaddr(p)
   }
   for (p <- 0 until IssueParams.nFpRd) {
-    fpRf.io.read(p).addr := fpRfRaddr(p)
+    fpRf.io.read(p).selection.get := fpArb.io.selection.get(p)
+    fpRf.io.read(p).addr          := fpRfRaddr(p)
   }
 
-  val intRfRdata = RegNext(VecInit((0 until IssueParams.nIntRd).map(p => intRf.io.read(p).data)))
+  val intRfRdata = VecInit(intRf.io.read.map(_.data))
   val fpRfRdata  = RegNext(VecInit((0 until IssueParams.nFpRd).map(p => fpRf.io.read(p).data)))
 
   // ------------------------------------------------------------------
@@ -180,8 +191,8 @@ class DataPath(
   pcExus.foreach { e =>
     val data0 = io.fromIQ(e.exuIdx)
     val read  = if (e.hasRedirect) io.bjuPcRead else io.pcRead(pcPortOfExu(e.exuIdx))
-    read.valid     := data0.valid && !IssueUtils.needFlush(data0.bits.common.robIdx, io.flush) &&
-      !IssueUtils.needFlush(data0.bits.common.robIdx, prevFlush) &&
+    read.valid     := data0.valid && !IssueUtils.flushByIndex(data0.bits.common.robIdx, io.flush) &&
+      !IssueUtils.flushByIndex(data0.bits.common.robIdx, prevFlush) &&
       (e.hasRedirect.B || data0.bits.common.instr(6, 0) === "b0010111".U)
     read.ftqPtr    := data0.bits.common.ftqPtr
     read.ftqOffset := data0.bits.common.ftqOffset
@@ -204,6 +215,7 @@ class DataPath(
   // Propagate only the previous cycle's fixed latency0 data0 failure; EXU identity must not cancel older results.
   val blocked0Lat   = Wire(Vec(nExu, Bool()))
   val blocked0LatD1 = RegNext(blocked0Lat, 0.U.asTypeOf(blocked0Lat))
+  val blockedMask   = VecInit(IssueParams.zeroLatencySources.map(blocked0LatD1(_))).asUInt
 
   val readFailedVec    = Wire(Vec(nExu, Bool()))
   val forwardCancelVec = Wire(Vec(nExu, Bool()))
@@ -216,51 +228,45 @@ class DataPath(
     val exu   = IssueParams.exuByIndex(e)
     val data0 = io.fromIQ(e)
 
-    val readFailed      = Wire(Vec(numSrc, Bool()))
+    val srcNotBlock     = !intArb.io.denied(e) && !fpArb.io.denied(e)
     val forwardCanceled = Wire(Vec(numSrc, Bool()))
-    val srcNotBlock     = (0 until numSrc)
-      .map { s =>
-        val intSlot             = exu.intRdPorts(s) >= 0
-        val fpSlot              = exu.fpRdPorts(s) >= 0
-        val intRead             = intSlot.B &&
-          SrcType
-            .isInteger(data0.bits.srcType(s)) && (DataSource.readReg(data0.bits.common.dataSources(s)) || rcMiss(e)(s))
-        val fpRead              = fpSlot.B &&
-          SrcType
-            .isFloating(data0.bits.srcType(s)) && (DataSource.readReg(data0.bits.common.dataSources(s)) || rcMiss(e)(s))
-        // Zero-latency cancellation advances along the dependency chain selected each cycle.
-        val forwardFromCanceled = DataSource.readForward(data0.bits.common.dataSources(s)) &&
-          VecInit((0 until nExu).map { p =>
-            data0.bits.common.exuSources(s) === (p + 1).U &&
-            blocked0LatD1(p)
-          }).asUInt.orR
-        readFailed(s)      := (intRead && !intArb.io.grant(e)(s)) || (fpRead && !fpArb.io.grant(e)(s))
-        forwardCanceled(s) := forwardFromCanceled
-        (!intRead || intArb.io.grant(e)(s)) &&
-        (!fpRead || fpArb.io.grant(e)(s)) &&
-        !forwardFromCanceled
-      }
-      .reduce(_ && _)
+    for (s <- 0 until numSrc) {
+      // Zero-latency cancellation advances along the dependency chain selected each cycle.
+      val forwardFromCanceled = DataSource.readForward(data0.bits.common.dataSources(s)) &&
+        VecInit((0 until nExu).map { p =>
+          data0.bits.common.exuSources(s) === (p + 1).U &&
+          blocked0LatD1(p)
+        }).asUInt.orR
+      forwardCanceled(s) := forwardFromCanceled
+    }
 
     val intWbOk         = !data0.bits.common.intWen || wbCollide.io.intGrant(e)
     val fpWbOk          = !data0.bits.common.fpWen || wbCollide.io.fpGrant(e)
     val data0LoadCancel = LoadShouldCancel(data0.bits.common.loadDependency, io.ldCancel)
-    val notBlock        = srcNotBlock && intWbOk && fpWbOk && !data0LoadCancel
+    val cancelForward   = if (predecoded) (io.hints.get(e).forwardMask & blockedMask).orR else forwardCanceled.asUInt.orR
+    when(data0.valid) {
+      assert(cancelForward === forwardCanceled.asUInt.orR, "zero-latency forward mask differs from source identity")
+    }
+    val notBlock        = srcNotBlock && !cancelForward && intWbOk && fpWbOk && !data0LoadCancel
     intWbOkVec(e) := intWbOk
     fpWbOkVec(e)  := fpWbOk
 
-    val data1EntryFlush = IssueUtils.needFlush(data0.bits.common.robIdx, io.flush) ||
-      IssueUtils.needFlush(data0.bits.common.robIdx, prevFlush)
-    val data1OutFlush   = IssueUtils.needFlush(data1Data(e).common.robIdx, io.flush) ||
-      IssueUtils.needFlush(data1Data(e).common.robIdx, prevFlush)
+    val data1EntryFlush = IssueUtils.flushByIndex(data0.bits.common.robIdx, io.flush) ||
+      IssueUtils.flushByIndex(data0.bits.common.robIdx, prevFlush)
+    val data1OutFlush   = IssueUtils.flushByIndex(data1Data(e).common.robIdx, io.flush) ||
+      IssueUtils.flushByIndex(data1Data(e).common.robIdx, prevFlush)
 
     // data0 sends block only on failure; a pass leaves valid low and the entry advances its timer to data1.
-    val data0Blocked = data0.valid && !notBlock
-    readFailedVec(e)    := data0.valid && readFailed.asUInt.orR
-    forwardCancelVec(e) := data0.valid && forwardCanceled.asUInt.orR
+    // Inactive requests always receive a grant. No late validity or source
+    // type decode is needed on the read-denial path.
+    val data0Blocked = !srcNotBlock || (data0.valid && (cancelForward || !intWbOk || !fpWbOk || data0LoadCancel))
+    assert(data0Blocked === (data0.valid && !notBlock), "read denial for an inactive request")
+    readFailedVec(e)    := data0.valid && !srcNotBlock
+    forwardCancelVec(e) := data0.valid && cancelForward
     loadCancelVec(e)    := data0.valid && data0LoadCancel
     data0BlockVec(e)    := data0Blocked
     retryPriority.foreach { priority =>
+      priority.io.sameOwner.foreach(_(e) := io.hints.get(e).sameOwner)
       priority.io.request(e).valid          := data0.valid
       priority.io.request(e).bits.robIdx    := data0.bits.common.robIdx
       priority.io.request(e).bits.robUopIdx := data0.bits.common.robUopIdx
@@ -387,26 +393,28 @@ class DataPath(
     io.perf.fpWbConflict(p) := cnt
   }
 
-  val readBlockCnt = RegInit(0.U(32.W))
-  val wbBlockCnt   = RegInit(0.U(32.W))
-  readBlockCnt           := readBlockCnt + PopCount(readFailedVec).asUInt
-  wbBlockCnt             := wbBlockCnt + PopCount(
-    (0 until nExu).map(e => io.fromIQ(e).valid && (!intWbOkVec(e) || !fpWbOkVec(e)))
-  ).asUInt
-  io.perf.data0BlockRead := readBlockCnt
-  io.perf.data0BlockWb   := wbBlockCnt
-
+  // The late event sum can carry at most once into the high part.
   def eventCount(event: UInt): UInt = {
     val count = RegInit(0.U(32.W))
-    when(event =/= 0.U)(count := count + event)
+    val split = event.getWidth
+    val low   = count(split - 1, 0) +& event
+    val high  = count >> split
+    count := Cat(Mux(low(split), high +% 1.U, high), low(split - 1, 0))
     count
   }
-  io.perf.data0BlockForward := eventCount(PopCount(forwardCancelVec))
+  io.perf.data0BlockRead := eventCount(PopCount(readFailedVec))
+  io.perf.data0BlockWb         := eventCount(
+    PopCount(
+      (0 until nExu).map(e => io.fromIQ(e).valid && (!intWbOkVec(e) || !fpWbOkVec(e)))
+    )
+  )
+  io.perf.data0BlockForward    := eventCount(PopCount(forwardCancelVec))
   io.perf.data0BlockLoad       := eventCount(PopCount(loadCancelVec))
   io.perf.data0BlockTotal      := eventCount(PopCount(data0BlockVec))
   io.perf.readPriorityAttempts := eventCount(boostExuOH.orR.asUInt)
-  io.perf.regCacheMiss         := eventCount(
-    PopCount((0 until nExu).flatMap(e => (0 until numSrc).map(s => io.fromIQ(e).valid && rcMiss(e)(s))))
-  )
+  io.perf.regCacheMiss         :=
+    (if (params.enableRegCache)
+       eventCount(PopCount((0 until nExu).flatMap(e => (0 until numSrc).map(s => io.fromIQ(e).valid && rcMiss(e)(s)))))
+     else 0.U)
 
 }

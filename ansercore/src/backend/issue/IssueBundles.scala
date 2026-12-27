@@ -188,10 +188,10 @@ class SelectedEntry(val params: BundleParams, val iq: IssueQueueParams) extends 
   val psrc           = Vec(iq.numSrc, UInt(params.physicalRegWidth.W))
   val regCacheIdx    = Option.when(params.enableRegCache)(Vec(iq.numSrc, UInt(params.regCacheIndexWidth.W)))
   val dataSources    = Vec(iq.numSrc, DataSource())
+  val forwardMask    = UInt(IssueParams.zeroLatencySources.size.W)
   val exuSources     = Vec(iq.numSrc, UInt(log2Ceil(params.maxExuCount + 1).W))
   val loadDependency = Vec(params.loadPipelineWidth, UInt(params.loadDependencyWidth.W))
   val isFirstIssue   = Bool()
-  val cancel         = Bool()
 }
 
 class IssueQueuePerf(val iq: IssueQueueParams) extends Bundle {
@@ -225,7 +225,6 @@ class EntriesIO(
   val data1Resp   = Vec(iq.numDeq, Flipped(Valid(new IssueEntryResponse(params))))
   val memFeedback = Option.when(iq.needsMemFeedback)(Input(Vec(iq.numDeq, new AnsMemFeedbackPorts(params))))
 
-  val deqReady = Vec(iq.numDeq, Input(Bool()))
   val deqSelOH = Vec(iq.numDeq, Flipped(Valid(UInt(iq.numEntries.W))))
 
   val enqEntryEnqReady = Vec(iq.numEnq, Output(Bool()))
@@ -233,9 +232,20 @@ class EntriesIO(
   val valid                = Output(UInt(iq.numEntries.W))
   val issued               = Output(UInt(iq.numEntries.W))
   val canIssue             = Output(UInt(iq.numEntries.W))
+  val intWrites            = Output(UInt(iq.numEntries.W))
+  val fpWrites             = Output(UInt(iq.numEntries.W))
+  val cancelled            = Output(UInt(iq.numEntries.W))
+  val uopTags              = Output(Vec(iq.numEntries, UInt(params.uop.uopIndexWidth.W)))
+  val tags                 = Output(Vec(iq.numEntries, UInt(params.robIndexWidth.W)))
   val fuType               = Vec(iq.numEntries, Output(FuType()))
   val deqEntry             = Vec(iq.numDeq, Valid(new SelectedEntry(params, iq)))
   val othersEntryEnqSelVec = Vec(iq.numEnq, Output(UInt(iq.numOthers.W)))
+}
+
+/** Local controls for the same Data0 transaction as deq. No independent handshake. */
+class IssueHints extends Bundle {
+  val sameOwner   = Bool()
+  val forwardMask = UInt(IssueParams.zeroLatencySources.size.W)
 }
 
 /** IssueQueue external interface. */
@@ -270,7 +280,8 @@ class IssueQueueIO(
   /** DataPath accepts every cycle; read conflicts and EXU rejection request retries through data0/data1Resp rather than
     * stalling here.
     */
-  val deq = MixedVec(
+  val hints = Output(Vec(iq.numDeq, new IssueHints))
+  val deq   = MixedVec(
     iq.exus.map(e =>
       Decoupled(
         new IssueQueueIssueBundle(
@@ -313,7 +324,8 @@ class SchedulerIO(
 
   val IQValidNumVec = Output(Vec(IssueParams.nExu, UInt(IssueParams.iqValidNumWidth.W)))
 
-  val deq = MixedVec(
+  val hints = Output(Vec(schd.numDeqPorts, new IssueHints))
+  val deq   = MixedVec(
     schd.deqExuIdx.map(e =>
       Decoupled(
         new IssueQueueIssueBundle(

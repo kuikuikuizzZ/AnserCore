@@ -20,6 +20,7 @@ class RenameTableIO(val params: BundleParams, val isInteger: Boolean) extends Bu
 
   val redirect       = Input(Bool())
   val cancelRecovery = Input(Bool())
+  val installed      = Output(Bool())
   val restoreDone    = Output(Bool())
   val commitSafeNext = Output(Bool())
   val replaySafeNext = Output(Bool())
@@ -70,7 +71,8 @@ class RenameTable(val isInteger: Boolean, val params: BundleParams = BundleParam
   val t1Snpt     = RegNext(io.snpt, 0.U.asTypeOf(io.snpt))
   val t2Snpt     = RegNext(t1Snpt, 0.U.asTypeOf(io.snpt))
   val t2Redirect = RegNext(t1Redirect && !io.cancelRecovery, false.B) && !io.cancelRecovery
-  io.restoreDone := RegNext(t2Redirect, false.B) && !io.cancelRecovery
+  io.installed   := RegNext(t2Redirect, false.B)
+  io.restoreDone := io.installed && !io.cancelRecovery
 
   // An integer commit needs one more reference check before its old register can be returned.
   // The free list accepts returns unconditionally on the same edge as the restore request.
@@ -78,7 +80,9 @@ class RenameTable(val isInteger: Boolean, val params: BundleParams = BundleParam
   io.commitSafeNext := !committing && (if (isInteger) !RegNext(committing, false.B) else true.B)
   // A pending T1 write retires on this edge. No later write may be entering the pipe.
   io.replaySafeNext := !clearSpec && !t1Redirect && !t2Redirect && !io.specWritePorts.map(_.wen).reduce(_ || _)
-  io.replayIdle     := !t1Redirect && !t2Redirect && !io.specWritePorts.map(_.wen).reduce(_ || _)
+  // The manager checks the RAB write side separately. Ordinary Rename is
+  // already excluded while ROB is completing recovery.
+  io.replayIdle     := !t1Redirect && !t2Redirect
 
   val snapshotGen = Module(new SnapshotGenerator(specTable))
   snapshotGen.io.enq      := t1Snpt.snptEnq
@@ -108,10 +112,12 @@ class RenameTable(val isInteger: Boolean, val params: BundleParams = BundleParam
 
   // Read ports prioritize write bypass over stored table contents.
   for ((port, i) <- io.readPorts.zipWithIndex) {
-    val t0Bypass   = io.specWritePorts.map { w =>
-      w.wen && Mux(port.hold, w.addr === t1Raddr(i), w.addr === port.addr)
+    // Hold and the address choose the match. The corresponding T1 write
+    // enable already includes the redirect mask and need not gate T0.
+    val matches    = io.specWritePorts.map { w =>
+      Mux(port.hold, w.addr === t1Raddr(i), w.addr === port.addr)
     }
-    val t1Bypass   = RegNext(Mux(clearSpec, 0.U.asTypeOf(VecInit(t0Bypass)), VecInit(t0Bypass)))
+    val t1Bypass   = VecInit(RegNext(VecInit(matches)).zip(t1WSpec).map { case (hit, w) => hit && w.wen })
     // bypass youngest write for same physical register
     val bypassData = BitUtils.priorityMux(t1Bypass.reverse, t1WSpec.map(_.data).reverse)
     port.data := Mux(t1Bypass.asUInt.orR, bypassData, t1Rdata(i))
@@ -163,6 +169,7 @@ class RenameTableManagerIO(val params: BundleParams) extends Bundle {
 
   val redirect       = Input(Bool())
   val cancelRecovery = Input(Bool())
+  val installed      = Output(Bool())
   val restoreDone    = Output(Bool())
   val commitSafeNext = Output(Bool())
   val replaySafeNext = Output(Bool())
@@ -208,10 +215,24 @@ class RenameTableManager(val params: BundleParams = BundleParams()) extends Modu
     rat.io.cancelRecovery := io.cancelRecovery
     rat.io.snpt           := io.snpt
   }
-  io.restoreDone    := intRat.io.restoreDone && fpRat.io.restoreDone
-  io.commitSafeNext := intRat.io.commitSafeNext && fpRat.io.commitSafeNext
+  io.installed   := intRat.io.installed && fpRat.io.installed
+  io.restoreDone := intRat.io.restoreDone && fpRat.io.restoreDone
+  // Every retired RAB mapping writes either the integer or the FP RAT.
+  // Only the extra integer reference check needs a register after that beat.
+  // The RAB commit strobe denotes a nonempty prefix. No lane-count
+  // comparison belongs on the path back to the recovery controller.
+  val sending     = io.rabCommits.isCommit
+  assert(!sending || io.rabCommits.commitValid.head, "RAB commit must start at lane zero")
+  val checkingInt = RegNext(intRat.io.archWritePorts.map(_.wen).reduce(_ || _), false.B)
+  io.commitSafeNext := !sending && !checkingInt
+  assert(
+    io.commitSafeNext === (intRat.io.commitSafeNext && fpRat.io.commitSafeNext),
+    "RAB retirement must identify the pending RAT writes",
+  )
   io.replaySafeNext := intRat.io.replaySafeNext && fpRat.io.replaySafeNext
-  io.replayIdle     := intRat.io.replayIdle && fpRat.io.replayIdle
+  // The free lists also block a walk with no valid lanes. Check the
+  // shared walk strobe directly, without re-encoding the lane count.
+  io.replayIdle     := intRat.io.replayIdle && fpRat.io.replayIdle && !io.rabCommits.isWalk
   assert(intRat.io.restoreDone === fpRat.io.restoreDone, "integer and floating restores lost synchronization")
 
   intRat.io.readPorts.zip(io.intReadPorts.flatten).foreach { case (ratPort, port) =>
@@ -238,7 +259,7 @@ class RenameTableManager(val params: BundleParams = BundleParams()) extends Modu
     fpRat.io.archWritePorts(i).addr  := info.ldest
     fpRat.io.archWritePorts(i).data  := info.pdest
 
-    // Apply walk recovery first; later rename writes override speculative mappings.
+    // Replay and ordinary rename own disjoint beats.
     intRat.io.specWritePorts(i).wen  := io.rabCommits.isWalk && walkValid && info.rfWen
     intRat.io.specWritePorts(i).addr := info.ldest
     intRat.io.specWritePorts(i).data := info.pdest
@@ -248,15 +269,17 @@ class RenameTableManager(val params: BundleParams = BundleParams()) extends Modu
   }
 
   for ((spec, rename) <- intRat.io.specWritePorts.zip(io.intRenamePorts)) {
-    when(rename.wen) {
-      spec.wen  := true.B
+    // Select the address and data in parallel with normal admission.
+    when(!io.rabCommits.isWalk) {
+      spec.wen  := rename.wen
       spec.addr := rename.addr
       spec.data := rename.data
     }
   }
   for ((spec, rename) <- fpRat.io.specWritePorts.zip(io.fpRenamePorts)) {
-    when(rename.wen) {
-      spec.wen  := true.B
+    // Select the address and data in parallel with normal admission.
+    when(!io.rabCommits.isWalk) {
+      spec.wen  := rename.wen
       spec.addr := rename.addr
       spec.data := rename.data
     }

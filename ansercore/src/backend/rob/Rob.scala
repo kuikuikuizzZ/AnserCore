@@ -22,7 +22,7 @@ class Rob(
   val commitBuffer   = Module(new RobCommitBuffer(params, config))
   val exceptionGen   = Module(new RobExceptionGen(params, config))
   val boundary       = Module(new RobBoundary(params))
-  val rab            = Module(new RobRab(params, config))
+  val rab            = Module(new RobRab(params, config, earlyRequests = true))
 
   // Keep eight-lane destination and architectural counts to three adder levels.
   private def sumCounts(values: Seq[UInt]): UInt = {
@@ -53,7 +53,7 @@ class Rob(
   // The snapshot directory registered its selection on the broadcast edge. Both FIFOs and
   // Rename sample the same selection here; the fallback RAB head includes the entire drain.
   // Drain blocks new retirement. Only credits registered before this cycle can remain.
-  val startRecovery = recoveryState === drain && !redirect && !rab.io.pending.orR && io.commitSafeNext
+  val startRecovery = recoveryState === drain && !redirect && !rab.io.hasPending && io.commitSafeNext
   val snapshot      = io.snapshotRestore
   val robBase       = Mux(snapshot.valid, snapshot.bits.robPtr, commit.io.deqPtr)
   io.restore             := startRecovery
@@ -130,14 +130,15 @@ class Rob(
 
   enqPtr.io.needAlloc         := io.enq.needAlloc
   enqPtr.io.deqPtr            := commit.io.deqPtr
+  enqPtr.io.nextHead          := commit.io.nextHead
   enqPtr.io.deqCount          := commit.io.deqCount
   enqPtr.io.rewind.valid      := io.redirectIn.valid
   enqPtr.io.rewind.bits       := RobPtr.fromUInt(io.redirectIn.bits.robIdx, config) +
     Mux(io.redirectIn.bits.flushItself, 0.U, 1.U)
-  enqPtr.io.blocked           := recovering || boundaryPcPending || boundary.io.boundaryProtectionActive || !rab.io.canAccept || banks
+  enqPtr.io.blocked           := recovering || boundaryPcPending || boundary.io.boundaryProtectionActive || banks
     .map(_.io.hasBlockBackward)
     .reduce(_ || _)
-  io.enq.canAcceptForDispatch := enqPtr.io.canAcceptForDispatch
+  io.enq.canAcceptForDispatch := enqPtr.io.canAcceptForDispatch && rab.io.canAccept
   io.enq.isEmpty              := enqPtr.io.isEmpty
 
   val accepted     = io.enq.req.map(r => r.valid && io.enq.canAcceptForDispatch)
@@ -156,16 +157,25 @@ class Rob(
   val wbPreprocess = Module(new RobWbPreprocess(params, config))
   wbPreprocess.io.in       := io.writeback
   wbPreprocess.io.redirect := io.redirectIn
-  val wb     = wbPreprocess.io.out
-  val liveWb = Wire(chiselTypeOf(wb))
+  val wb       = wbPreprocess.io.out
+  val windowWb = Wire(chiselTypeOf(wb))
   for (port <- 0 until config.writebackPorts) {
     val ptr      = RobPtr.fromUInt(wb(port).bits.robIdx, config)
     val distance = (ptr.toUInt - commit.io.deqPtr.toUInt)(config.ptrWidth - 1, 0)
-    val killed   = io.redirectIn.valid &&
-      ptr.needFlush(RobPtr.fromUInt(io.redirectIn.bits.robIdx, config), io.redirectIn.bits.flushItself)
-    liveWb(port)       := wb(port)
-    liveWb(port).valid := wb(port).valid && distance < enqPtr.io.occupancy && !killed
-
+    // The live window is shorter than one wrap. Compare the two bounds in
+    // parallel rather than subtracting the head before comparing occupancy.
+    val inWindow = !ptr.isBefore(commit.io.deqPtr) && ptr.isBefore(enqPtr.io.enqPtr)
+    when(wb(port).valid) {
+      assert(inWindow === (distance < enqPtr.io.occupancy), "writeback window disagrees with ROB occupancy")
+    }
+    // Each consumer already checks this cycle's redirect. In a bank the
+    // generation, row and bank must all match, so killing the resident row
+    // also suppresses every completion for it. Do not serialize this check
+    // with the port hit logic. The prior-cycle filter remains in preprocessing.
+    windowWb(port)                        := wb(port)
+    windowWb(port).valid                  := wb(port).valid && inWindow
+    exceptionGen.io.writeback(port).valid := windowWb(port).valid
+    exceptionGen.io.writeback(port).bits.fromFull(wb(port).bits)
   }
 
   io.snapshotCapture := 0.U.asTypeOf(io.snapshotCapture)
@@ -191,7 +201,7 @@ class Rob(
       io.snapshotCapture.bits.slot   := req.snapshotSlot
       io.snapshotCapture.bits.robPtr := RobPtr.fromUInt(req.robIdx, config)
       io.snapshotCapture.bits.rabPtr := rab.io.enqPtr +
-        PopCount((0 until lane).map(i => accepted(i) && io.enq.req(i).bits.needWriteRf))
+        PopCount((0 until lane).map(i => io.enq.needAlloc(i) && io.enq.req(i).bits.needWriteRf))
     }
   }
 
@@ -200,51 +210,70 @@ class Rob(
     bank.io.head      := commit.io.deqPtr
     bank.io.occupancy := enqPtr.io.occupancy
     bank.io.readRowOH := commitBuffer.io.readRowOH
-    bank.io.writeback := liveWb
+    bank.io.writeback := windowWb
     bank.io.redirect  := io.redirectIn
     for (row <- 0 until config.bankEntries) {
       bank.io.clear(row) := commit.io.retiredSlots(bankIndex) && commit.io.deqPtr.row === row.U
     }
 
-    // Select the group before the shared admission grant. Only writeData.valid can modify the bank.
-    val hits         = io.enq.req.zip(pointers).map { case (req, ptr) => req.valid && ptr.bank === bankIndex.U }
-    val requests     = hits.zip(io.enq.req.map(_.bits))
-    val first        = PriorityMux(requests)
-    val last         = PriorityMux(requests.reverse)
-    val previous     = bank.io.updateData
-    val continuing   = previous.valid && previous.robIdx === first.robIdx
-    val oldUops      = Mux(continuing, previous.enqueuedUops, 0.U)
-    val acceptedUops = oldUops +& PopCount(hits)
-    val destCount    = Mux(continuing, previous.realDestSize, 0.U) +&
-      PopCount(requests.map { case (hit, req) => hit && req.needWriteRf })
-    bank.io.writeAddr := RobPtr.fromUInt(first.robIdx, config).row
+    // A bank sees at most one group. The first candidate identifies the
+    // row before acceptance, the last accepted member determines its end PC.
+    val candidates    = io.enq.needAlloc.zip(pointers).map { case (valid, p) => valid && p.bank === bankIndex.U }
+    val hits          = io.enq.req.zip(pointers).map { case (req, ptr) => req.valid && ptr.bank === bankIndex.U }
+    val requests      = hits.zip(io.enq.req.map(_.bits))
+    val firstOH       = PriorityEncoderOH(VecInit(candidates).asUInt)
+    val lastOH        = Reverse(PriorityEncoderOH(Reverse(VecInit(hits).asUInt)))
+    val first         = Mux1H(firstOH, io.enq.req.map(_.bits))
+    val last          = Mux1H(lastOH, io.enq.req.map(_.bits))
+    // Every earlier member of the same group is accepted with the last one.
+    val prefixDests   = candidates.indices.map { i =>
+      PopCount((0 to i).map(k => candidates(k) && io.enq.req(k).bits.needWriteRf))
+    }
+    // Each accepted prefix changes only the bits flipped by this increment.
+    // XOR the selected changes to get its final count without a priority mux.
+    val changes       = prefixDests.indices.map { i =>
+      val previous = if (i == 0) 0.U else prefixDests(i - 1)
+      Mux(hits(i), prefixDests(i) ^ previous, 0.U)
+    }
+    val incomingDests = VecInit(changes.map(_.pad(params.uop.archDestCountWidth))).reduceTree(_ ^ _)
+    assert(incomingDests === Mux1H(lastOH, prefixDests), "destination increments disagree with the accepted prefix")
+    bank.io.writeAddr       := RobPtr.fromUInt(first.robIdx, config).row
     bank.io.writeData.valid := io.enq.canAcceptForDispatch && VecInit(hits).asUInt.orR
     val entry = bank.io.writeData.bits
-    entry.elements.foreach { case (name, data) =>
-      data := Mux(continuing, previous.elements(name), 0.U.asTypeOf(data))
-    }
-    entry.valid := true.B
-    entry.allocFlag     := Mux(continuing, previous.allocFlag, RobPtr.fromUInt(first.robIdx, config).flag)
+    entry               := 0.U.asTypeOf(entry)
+    entry.valid         := true.B
+    entry.allocFlag     := RobPtr.fromUInt(first.robIdx, config).flag
     entry.lastIsRvc     := last.lastIsRvc
     entry.ftqPtr        := last.ftqPtr
     entry.ftqOffset     := last.lastOffset
     entry.commitType    := first.commitType
-    entry.group         := Mux(continuing, previous.group, first.group)
-    entry.enqueuedUops  := acceptedUops
-    entry.pendingWB     := Mux(continuing, previous.pendingWB, first.group.numWB)
-    entry.realDestSize  := destCount
-    entry.needFlush     := (continuing && previous.needFlush) || requests
+    entry.group         := first.group
+    entry.enqueuedUops  := last.robUopIdx +& 1.U
+    entry.pendingWB     := first.group.numWB
+    entry.realDestSize  := incomingDests
+    entry.needFlush     := requests
       .map { case (hit, req) =>
         hit && (req.hasException || req.replayInst || req.commitSelfFlush)
       }
       .reduce(_ || _)
-    entry.fpWen         := (continuing && previous.fpWen) || requests.map { case (hit, req) => hit && req.fpWen }.reduce(_ || _)
-    entry.flushPipe     := (continuing && previous.flushPipe) ||
-      requests.map { case (hit, req) => hit && req.commitSelfFlush }.reduce(_ || _)
-    entry.blockBackward := (continuing && previous.blockBackward) ||
-      requests.map { case (hit, req) => hit && req.blockBackward }.reduce(_ || _)
+    entry.fpWen         := requests.map { case (hit, req) => hit && req.fpWen }.reduce(_ || _)
+    entry.flushPipe     := requests.map { case (hit, req) => hit && req.commitSelfFlush }.reduce(_ || _)
+    entry.blockBackward := requests.map { case (hit, req) => hit && req.blockBackward }.reduce(_ || _)
     entry.isWfi         := first.isWfi
+
+    // The dynamic read is an assertion-only reference, never a write-data source.
+    val previous     = bank.io.updateData
+    val continuing   = previous.valid && previous.robIdx === first.robIdx
+    val oldUops      = Mux(continuing, previous.enqueuedUops, 0.U)
+    val acceptedUops = oldUops +& PopCount(hits)
+    val destCount    = Mux(continuing, previous.realDestSize, 0.U) +& incomingDests
     when(bank.io.writeData.valid) {
+      assert(
+        incomingDests === PopCount(requests.map { case (hit, req) => hit && req.needWriteRf }),
+        "destination prefix crossed a stalled lane",
+      )
+      assert((firstOH & VecInit(hits).asUInt).orR, "oldest ROB bank candidate did not fire")
+      assert(acceptedUops === entry.enqueuedUops, "last accepted member is not contiguous")
       assert(
         first.group.numUops =/= 0.U && first.group.numUops <= params.uop.maxUopsPerEntry.U,
         "invalid ROB group size",
@@ -326,30 +355,65 @@ class Rob(
   boundary.io.capture.bits.fault            := pendingContext.fault || io.pcResponseFault.orR
   boundary.io.capture.bits.cause            := Mux(pendingContext.fault, pendingContext.cause, io.pcResponseFault)
   boundary.io.capture.bits.resumeSequential := io.pcResponseIsSequential
-  boundary.io.capture.bits.trapValue        := Mux(
+  // Relative payloads only describe the first or second half of an instruction.
+  // Generate all carries in parallel; the absolute trap value never enters the adder.
+  val relativeValue = Mux(pendingContext.trapValue(1), PcStep.by(resolvedPc, 2), resolvedPc)
+  when(boundaryPcPending && pendingContext.tvalIsPcRelative) {
+    assert(pendingContext.trapValue === 0.U || pendingContext.trapValue === 2.U, "unknown fetch fault offset")
+    assert(relativeValue === resolvedPc + pendingContext.trapValue, "incorrect faulting halfword address")
+  }
+  boundary.io.capture.bits.trapValue := Mux(
     !pendingContext.fault && io.pcResponseFault.orR,
     resolvedPc,
-    Mux(pendingContext.tvalIsPcRelative, resolvedPc + pendingContext.trapValue, pendingContext.trapValue),
+    Mux(pendingContext.tvalIsPcRelative, relativeValue, pendingContext.trapValue),
   )
-  boundary.io.interrupt                     := io.csr.interrupt
-  io.csr.trapRequest                        <> boundary.io.trapRequest
-  boundary.io.trapResponse                  <> io.csr.trapResponse
-  boundary.io.flushAccepted                 := io.flushAccepted
-  io.preciseBoundaryPending                 := boundary.io.boundaryProtectionActive || commit.io.boundary.valid || boundaryPcPending || redirectBroadcastPending
+  boundary.io.interrupt              := io.csr.interrupt
+  io.csr.trapRequest                 <> boundary.io.trapRequest
+  boundary.io.trapResponse           <> io.csr.trapResponse
+  boundary.io.flushAccepted          := io.flushAccepted
+  io.preciseBoundaryPending          := boundary.io.boundaryProtectionActive || commit.io.boundary.valid || boundaryPcPending || redirectBroadcastPending
   // The registered head already includes prior admissions. A contiguous group becomes
   // complete as soon as its last member is admitted, independently of the bank update mux.
-  val cachedHead     = commitBuffer.io.entries(head.bank)
-  val cachedLive     = commitBuffer.io.valid && cachedHead.valid && cachedHead.allocFlag === head.flag
-  val headAdmissions = io.enq.req.map(r => r.valid && r.bits.robIdx === head.toUInt)
-  val headCompleted  = io.enq.canAcceptForDispatch && VecInit(io.enq.req.zip(headAdmissions).map { case (r, hit) =>
-    hit && r.bits.robUopIdx +& 1.U === r.bits.group.numUops
-  }).asUInt.orR
-  val headEnqEvent   = VecInit(exceptionGen.io.enq.map(r => r.valid && r.bits.robIdx === head.toUInt)).asUInt.orR
-  val headReady      = (cachedLive && cachedHead.allEnqueued) || headCompleted
-  val headBlocked    = (cachedLive && cachedHead.needFlush) || headEnqEvent || exceptionGen.io.headWbEvent
-  val allowHead      = !recovering && !boundary.io.boundaryProtectionActive && !boundaryPcPending
-  io.nonSpecHead.valid         := allowHead && headReady && (!headBlocked || exceptionGen.io.headFlushOnly)
+  val cachedHead                          = commitBuffer.io.entries(head.bank)
+  val cachedLive                          = commitBuffer.io.valid && cachedHead.valid && cachedHead.allocFlag === head.flag
+  val atHead                              = io.enq.req.map(_.bits.robIdx === head.toUInt)
+  val endsGroup                           = io.enq.req.map(r => r.bits.robUopIdx +& 1.U === r.bits.group.numUops)
+  val raisesEvent                         = io.enq.req.map(r => r.bits.hasException || r.bits.replayInst || r.bits.commitSelfFlush)
+  def acceptedHead(mask: Seq[Bool]): Bool =
+    VecInit(accepted.indices.map(i => accepted(i) && atHead(i) && mask(i))).asUInt.orR
+  val headCompleted                       = acceptedHead(endsGroup)
+  val headEnqEvent                        = acceptedHead(raisesEvent)
+  val headReady                           = (cachedLive && cachedHead.allEnqueued) || headCompleted
+  // At the retirement head a matching completion is live iff the ROB
+  // is nonempty. Recovery suppresses the request, including on redirect.
+  val currentEvent                        = exceptionGen.io.out
+  val currentHit                          = currentEvent.valid && currentEvent.bits.robIdx === head.toUInt
+  val sealedHead                          = currentHit && currentEvent.bits.faultFinal
+  val atHeadWb                            = wb.map(w => w.valid && w.bits.robIdx === head.toUInt)
+  val wbAllowed                           = !enqPtr.io.isEmpty && !sealedHead
+  val wbFault                             = wbAllowed && wb
+    .zip(atHeadWb)
+    .map { case (w, hit) =>
+      hit && (w.bits.exceptionBits.orR || w.bits.replayInst)
+    }
+    .reduce(_ || _)
+  val wbFlush                             = wbAllowed && wb.zip(atHeadWb).map { case (w, hit) => hit && w.bits.flushPipe }.reduce(_ || _)
+  val fault                               = wbFault || (currentHit && (currentEvent.bits.exceptionBits.orR || currentEvent.bits.replayInst))
+  val headBlocked                         = (cachedLive && cachedHead.needFlush) || headEnqEvent || wbFault || wbFlush
+  val flushOnly                           = (currentHit || wbFlush) && !fault
+  val allowHead                           = !recovering && !boundary.io.boundaryProtectionActive && !boundaryPcPending
+  io.nonSpecHead.valid := allowHead && headReady && (!headBlocked || flushOnly)
+  // A maintenance instruction is a singleton and has already passed issue.
+  // Its permit cannot depend on any admissions in the current Dispatch group.
+  // Keep the same head, boundary and live writeback checks as nonSpecHead.
+  val residentReady   = cachedLive && cachedHead.allEnqueued
+  val residentBlocked = cachedHead.needFlush || wbFault || wbFlush
+  io.maintenanceHeadReady      := allowHead && residentReady && (!residentBlocked || flushOnly)
   when(allowHead) {
+    assert(
+      (wbFault || wbFlush) === exceptionGen.io.headWbEvent && flushOnly === exceptionGen.io.headFlushOnly,
+      "direct head check disagrees with filtered completion events",
+    )
     val bypassReady = liveHead.valid && liveHead.robIdx === head.toUInt && liveHead.allEnqueued
     assert(headReady === bypassReady, "head admission differs from live bank")
     when(bypassReady) {
@@ -361,15 +425,11 @@ class Rob(
   }
   io.nonSpecHead.bits          := commit.io.deqPtr.toUInt
   exceptionGen.io.redirect     := io.redirectIn
-  for (i <- liveWb.indices) {
-    exceptionGen.io.writeback(i).valid := liveWb(i).valid
-    exceptionGen.io.writeback(i).bits.fromFull(liveWb(i).bits)
-  }
   exceptionGen.io.retireBase   := commit.io.deqPtr.toUInt
   exceptionGen.io.retiredSlots := commit.io.retiredSlots
 
-  io.commits        := commit.io.commits
-  io.commits.isWalk := scanFire
+  io.commits           := commit.io.commits
+  io.commits.isWalk    := scanFire
   for (lane <- 0 until config.walkWidth) {
     io.commits.walkValid(lane)             := io.commits.isWalk && lane.U < walkRemaining
     io.commits.walkInfo(lane).realDestSize := walkSizes(walkPtrs(lane).bank)
@@ -384,18 +444,67 @@ class Rob(
       )
     }
   }
-  rab.io.demand     := PopCount(io.enq.needAlloc)
-  rab.io.commitSize := sumCounts(
-    io.commits.info
-      .zip(io.commits.commitValid)
-      .map { case (info, valid) => Mux(valid, info.realDestSize, 0.U) }
+  rab.io.needAlloc.get := io.enq.needAlloc
+  rab.io.demand        := PopCount(io.enq.needAlloc)
+  // Prepare physical prefixes before the retirement decision. A prefix ends at
+  // the last retired bank and cannot contain more than commitWidth live entries.
+  val slots       = commit.io.retiredSlots
+  val commitSizes = commitBuffer.io.entries.zip(commitBuffer.io.consumed).map { case (e, used) =>
+    Mux(used, 0.U, e.realDestSize)
+  }
+  rab.io.commitSize := Mux1H(slots.indices.map { b =>
+    val last = slots(b) && (if (b + 1 == slots.size) true.B else !slots(b + 1))
+    last -> sumCounts(commitSizes.take(b + 1).takeRight(config.commitWidth))
+  })
+  assert(
+    rab.io.commitSize === sumCounts(
+      io.commits.info
+        .zip(io.commits.commitValid)
+        .map { case (info, valid) => Mux(valid, info.realDestSize, 0.U) }
+    ),
+    "retirement credit does not match the packed destinations",
   )
   rab.io.recovering := recovering
   rab.io.redirect   := io.redirectIn.valid
-  rab.io.walkSize   := sumCounts(
-    io.commits.walkInfo
-      .zip(io.commits.walkValid)
-      .map { case (info, valid) => Mux(valid, info.realDestSize, 0.U) }
+  // Walk may span two rows. Only the ordered trace needs a barrel rotation.
+  val headLine                                        = Cat(walkPtr.flag, walkPtr.row)
+  val tailLine                                        = Cat(retainedTail.flag, retainedTail.row)
+  val sameLine                                        = headLine === tailLine
+  val adjacent                                        = (headLine +% 1.U) === tailLine
+  val walkAmounts                                     = walkSizes.zipWithIndex.map { case (size, b) =>
+    val fromStart = b.U >= walkPtr.bank
+    val beforeEnd = b.U < retainedTail.bank
+    // Same row: intersection. Adjacent rows: union. A more distant
+    // tail leaves a complete line, even across a generation wrap.
+    val covered   = Mux(sameLine, fromStart && beforeEnd, !adjacent || fromStart || beforeEnd)
+    Mux(scanFire && covered, size, 0.U)
+  }
+  // Defer carry propagation until there are just two partial sums.
+  private def compressCounts(values: Seq[UInt]): UInt = {
+    val width = config.rabWalkCountWidth
+    if (values.size <= 2) values.reduce(_ +% _)
+    else {
+      val reduced = values
+        .grouped(3)
+        .flatMap {
+          case Seq(a, b, c) =>
+            val ab    = a ^ b
+            val carry = ((a & b) | (ab & c)) << 1
+            Seq(ab ^ c, carry(width - 1, 0))
+          case rest         => rest
+        }
+        .toSeq
+      compressCounts(reduced)
+    }
+  }
+  rab.io.walkSize := compressCounts(walkAmounts.map(_.pad(config.rabWalkCountWidth)))
+  assert(
+    rab.io.walkSize === sumCounts(
+      io.commits.walkInfo
+        .zip(io.commits.walkValid)
+        .map { case (info, valid) => Mux(valid, info.realDestSize, 0.U) }
+    ),
+    "walk credit does not match the ordered destinations",
   )
 
   io.rabCommits         := rab.io.rabCommits

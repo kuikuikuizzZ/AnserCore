@@ -23,7 +23,7 @@ class RobExceptionGenIO(val params: BundleParams, val config: RobParams) extends
 /** The commit buffer and the oldest event sample the same admission and completion edge. */
 class RobExceptionGen(val params: BundleParams, val config: RobParams) extends Module {
   val io      = IO(new RobExceptionGenIO(params, config))
-  val current = Wire(Valid(new RobExceptionInfo(params)))
+  val current = RegInit(0.U.asTypeOf(Valid(new RobExceptionInfo(params))))
   io.out := current
 
   private val wbCandidates = io.writeback
@@ -56,88 +56,78 @@ class RobExceptionGen(val params: BundleParams, val config: RobParams) extends M
   io.headWbEvent := headEvents.tail.map(_._1).foldLeft(false.B)(_ || _)
   io.headFlushOnly := VecInit(headEvents.map(_._1)).asUInt.orR && !VecInit(headEvents.map(_._2)).asUInt.orR
 
-  // Keep all same-entry contributors for the flags, but just one source for the wide payload.
-  private case class Node(valid: Bool, idx: UInt, key: UInt, members: UInt, winner: UInt)
+  // Age, within-group priority and cancellation are independent comparisons.
+  // Source order breaks ties: current, admissions in program order, then WB ports.
   private val candidates = Seq(current) ++ io.enq ++ wbCandidates
+  private val ids        = candidates.map(event => RobPtr.fromUInt(event.bits.robIdx, config))
   private val base       = RobPtr.fromUInt(io.retireBase, config)
   private val redirect   = RobPtr.fromUInt(io.redirect.bits.robIdx, config)
-  private val leaves     = candidates.zipWithIndex.map { case (event, i) =>
+  private val keys       = candidates.map { event =>
     val b        = event.bits
-    val ptr      = RobPtr.fromUInt(b.robIdx, config)
-    val retired  = ptr.flag === base.flag && ptr.row === base.row && io.retiredSlots(ptr.bank)
-    val valid    = event.valid && !retired
-    val source   = (BigInt(1) << i).U(candidates.size.W)
-    // A replay/flush without an exception never displaces the first payload in a tie.
-    val faultKey = Cat(ExceptionCause.rank(b.exceptionBits), b.robUopIdx, b.completionIdx)
-    val key      = Cat(!b.exceptionBits.orR, Mux(b.exceptionBits.orR, faultKey, 0.U))
+    val fault    = b.exceptionBits.orR
+    val priority = Cat(ExceptionCause.rank(b.exceptionBits), b.robUopIdx, b.completionIdx)
+    Cat(!fault, Mux(fault, priority, 0.U))
+  }
+  private val live       = candidates.zip(ids).map { case (event, ptr) =>
+    val lineHit = ptr.flag === base.flag && ptr.row === base.row
+    val slot    = Mux(lineHit, UIntToOH(ptr.bank, config.bankCount), 0.U)
+    val retired = (slot & io.retiredSlots.asUInt).orR
     when(event.valid) {
-      val distance = b.robIdx - io.retireBase
+      val distance = event.bits.robIdx - io.retireBase
       assert(retired === (distance < PopCount(io.retiredSlots)), "retired event outside the ROB prefix")
     }
-    Node(valid, b.robIdx, key, Mux(valid, source, 0.U), source)
+    val killed  = io.redirect.valid && ptr.needFlush(redirect, io.redirect.bits.flushItself)
+    (event.valid && !killed) && !retired
   }
 
-  // Contiguous halves preserve source order even when the candidate count is odd.
-  private def select(nodes: Seq[Node]): Node = {
-    if (nodes.size == 1) nodes.head
-    else {
-      val (left, right) = nodes.splitAt(nodes.size / 2)
-      val a             = select(left)
-      val b             = select(right)
-      val same          = b.idx === a.idx
-      val older         = RobPtr.fromUInt(b.idx, config).isBefore(RobPtr.fromUInt(a.idx, config))
-      val takeB         = b.valid && (!a.valid || older)
-      val preferB       = takeB || (b.valid && same && b.key < a.key)
-      Node(
-        a.valid || b.valid,
-        Mux(takeB, b.idx, a.idx),
-        Mux(preferB, b.key, a.key),
-        Mux(same, a.members | b.members, Mux(takeB, b.members, a.members)),
-        Mux(preferB, b.winner, a.winner),
+  private val pairs                                         = for {
+    i <- candidates.indices
+    j <- 0 until i
+  } yield {
+    val same    = ids(i) === ids(j)
+    val iOlder  = ids(i).isBefore(ids(j))
+    val preferI = keys(i) < keys(j)
+    (i, j, same, iOlder, preferI)
+  }
+  private val members                                       = candidates.indices.map { i =>
+    val older = pairs.collect {
+      case (`i`, j, same, iOlder, _) => live(j) && !same && !iOlder
+      case (j, `i`, _, jOlder, _)    => live(j) && jOlder
+    }
+    live(i) && !VecInit(older).asUInt.orR
+  }
+  private val winners                                       = candidates.indices.map { i =>
+    // Members of one identity always retire or flush together. The payload
+    // comparison need not wait for either result.
+    val better    = pairs.collect {
+      case (`i`, j, same, _, preferI) => candidates(j).valid && same && !preferI
+      case (j, `i`, same, _, preferJ) => candidates(j).valid && same && preferJ
+    }
+    val outranked = VecInit(better).asUInt.orR
+    members(i) && !outranked
+  }
+  private def merged(field: RobExceptionInfo => UInt): UInt =
+    VecInit(candidates.zip(members).map { case (e, include) =>
+      Mux(include, field(e.bits), 0.U)
+    }).reduceTree(_ | _)
+
+  private val present  = VecInit(live).asUInt.orR
+  private val winnerOH = VecInit(winners).asUInt
+  private val selected = Mux1H(winnerOH, candidates.map(_.bits))
+  current.valid              := present
+  current.bits               := selected
+  current.bits.exceptionBits := merged(_.exceptionBits)
+  current.bits.replayInst    := merged(_.replayInst).asBool
+  current.bits.flushPipe     := merged(_.flushPipe).asBool
+  current.bits.faultFinal    := merged(_.faultFinal).asBool
+  assert(PopCount(winnerOH) === present.asUInt, "oldest exception must have exactly one payload")
+  for (i <- candidates.indices) {
+    when(present) {
+      assert(
+        members(i) === (live(i) && candidates(i).bits.robIdx === selected.robIdx),
+        "exception flags must come from the selected ROB identity",
       )
     }
-  }
-
-  // Capture each half in parallel with the root decision. There is no extra retirement
-  // cycle: valid, identity, membership and payload selection are sampled on the same edge.
-  private val (left, right) = leaves.splitAt(leaves.size / 2)
-  private val halves        = Seq(select(left), select(right))
-  private val result        = select(halves)
-  // A redirect only removes a suffix. Compute presence independently of the winner.
-  private val survives      = leaves.map(n =>
-    n.valid && !(io.redirect.valid && RobPtr.fromUInt(n.idx, config).needFlush(redirect, io.redirect.bits.flushItself))
-  )
-  private val present       = VecInit(survives).asUInt.orR
-  current.valid       := RegNext(present, false.B)
-  current.bits.robIdx := RegNext(result.idx)
-  // Each half uses one wide one-hot mux, never a data mux per comparison level.
-  // Invalid payload registers may hold stale data. Only a surviving member can be selected.
-  private val payloads  = halves.map { half =>
-    RegEnable(Mux1H(half.winner, candidates.map(_.bits)), half.valid)
-  }
-  private val rightWins = RegNext((result.winner >> left.size).orR, false.B)
-  private val payload   = Mux(rightWins, payloads.last, payloads.head)
-  current.bits.trapValue        := payload.trapValue
-  current.bits.tvalIsPcRelative := payload.tvalIsPcRelative
-  current.bits.robUopIdx        := payload.robUopIdx
-  current.bits.completionIdx    := payload.completionIdx
-  private val member                                       = Seq(
-    RegNext(result.members(left.size - 1, 0).orR, false.B),
-    RegNext((result.members >> left.size).orR, false.B),
-  )
-  private def merged(flag: RobExceptionInfo => Bool): Bool = {
-    val mask = VecInit(candidates.map(e => flag(e.bits))).asUInt
-    halves.zip(member).map { case (h, used) => used && RegNext((h.members & mask).orR) }.reduce(_ || _)
-  }
-  current.bits.exceptionBits := VecInit.tabulate(params.exceptionBits)(i => merged(_.exceptionBits(i))).asUInt
-  current.bits.replayInst := merged(_.replayInst)
-  current.bits.flushPipe  := merged(_.flushPipe)
-  current.bits.faultFinal := merged(_.faultFinal)
-  when(result.valid) {
-    assert(PopCount(result.winner & result.members) === 1.U, "exception payload must belong to the oldest event")
-    val killed =
-      io.redirect.valid && RobPtr.fromUInt(result.idx, config).needFlush(redirect, io.redirect.bits.flushItself)
-    assert(present === !killed, "redirect did not remove an exception suffix")
   }
   private val previousRedirect = RegNext(io.redirect)
   private val previousBase  = RegNext(base)
@@ -153,7 +143,5 @@ class RobExceptionGen(val params: BundleParams, val config: RobParams) extends M
       ptr.flag =/= previousBase.flag || ptr.row =/= previousBase.row || !previousSlots(ptr.bank),
       "retired exception reappeared",
     )
-    assert(member.reduce(_ || _), "missing registered exception contributor")
-    assert(Mux(rightWins, member.last, member.head), "stale registered exception payload")
   }
 }

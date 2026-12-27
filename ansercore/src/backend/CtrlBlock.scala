@@ -158,10 +158,19 @@ class CtrlBlock(val params: BundleParams = BundleParams()) extends Module {
   val decodedT1 = Reg(Vec(width, new DecodedInst(params)))
 
   val visibleValid = VecInit(t1Valid.zip(fusion.io.clear).map { case (valid, clear) => valid && !clear })
-  val fired        = visibleValid
-    .zip(rename.io.in.map(_.ready))
-    .map { case (valid, ready) => !valid || ready } // only when no fuse should be valid
-    .reduce(_ && _)
+  // Rename applies one grant to the entire decoded group.
+  // Dispatch grants an empty pipeline. A redirect suppresses the input
+  // to Rename even when the T1 register still holds the previous group.
+  val empty        = !VecInit(renamePipe.io.out.map(_.valid)).asUInt.orR
+  val advance      = empty || (dispatch.io.localGroupReady && io.enqRob.canAcceptForDispatch)
+  assert(advance === dispatch.io.toRenameAllFire, "dispatch acceptance must match the held group")
+  val fired        = !rename.io.in.head.valid || (rename.io.out.head.valid && advance)
+  assert(fired === rename.io.in.head.ready, "group grant differs from rename ready")
+  assert(
+    fired === visibleValid.zip(rename.io.in).map { case (v, r) => !v || r.ready }.reduce(_ && _),
+    "decode and rename must hold the same group",
+  )
+  assert(rename.io.in.map(_.ready === rename.io.in.head.ready).reduce(_ && _), "rename grant split a decode group")
   val accept       = fired && !controlRedirect.valid
   decode.io.accept := accept
 
@@ -240,7 +249,7 @@ class CtrlBlock(val params: BundleParams = BundleParams()) extends Module {
     renamePipe.io.out(lane).ready      := dispatch.io.fromRename(lane).ready
   }
   renamePipe.io.flush      := controlRedirect.valid
-  renamePipe.io.outAllFire := dispatch.io.toRenameAllFire
+  renamePipe.io.outAllFire := advance
 
   // IQ preselection uses the current T1 group after fusion patches, one cycle before fromRename.
   for (lane <- 0 until width) {

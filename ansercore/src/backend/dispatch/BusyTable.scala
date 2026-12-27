@@ -56,39 +56,51 @@ class BusyTable(
   val allocMask = toMask(io.allocPregs)
   val wbMask    = toMask(io.wbPregs)
 
-  val table                = RegInit(VecInit(Seq.fill(numEntries)(ready)))
-  val dependencies         = RegInit(
+  val table                            = RegInit(VecInit(Seq.fill(numEntries)(ready)))
+  val dependencies                     = RegInit(
     VecInit(Seq.fill(numEntries)(0.U.asTypeOf(Vec(params.loadPipelineWidth, UInt(params.loadDependencyWidth.W)))))
   )
-  val wakes                = io.wakeUp.map { w =>
-    val wen         = if (isInt) w.bits.rfWen else w.bits.fpWen
-    val data0Cancel = io.cancel
-      .map(c => (if (isInt) c.intWen else c.fpWen) && c.pdest === w.bits.pdest)
-      .reduce(_ || _)
-    w.valid && wen && !(w.bits.is0Lat && data0Cancel) && !LoadShouldCancel(w.bits.loadDependency, io.ldCancel)
+  // Decode the destination independently of cancellation. A zero-latency
+  // failure revokes only a matching destination in the same register domain.
+  private def decode(addr: UInt): UInt = {
+    val lowBits = math.min(4, addrWidth)
+    val low     = UIntToOH(addr(lowBits - 1, 0))
+    val high    = UIntToOH(addr >> lowBits)
+    VecInit((0 until numEntries).map(i => high(i >> lowBits) && low(i & ((1 << lowBits) - 1)))).asUInt
   }
-  val nextWakeDependencies = io.wakeUp.zip(loadLanes).map { case (w, lane) =>
+  val cancelMask                       = io.cancel
+    .map { c =>
+      Mux(if (isInt) c.intWen else c.fpWen, decode(c.pdest), 0.U)
+    }
+    .reduce(_ | _)
+  val wakeMasks                        = io.wakeUp.map { w =>
+    val wen   = if (isInt) w.bits.rfWen else w.bits.fpWen
+    val valid = w.valid && wen && !LoadShouldCancel(w.bits.loadDependency, io.ldCancel)
+    val dest  = Mux(valid, decode(w.bits.pdest), 0.U)
+    (dest, w.bits.is0Lat)
+  }
+  val nextWakeDependencies             = io.wakeUp.zip(loadLanes).map { case (w, lane) =>
     IssueUtils.wakeupDependency(w.bits.loadDependency, lane)
   }
   for (idx <- 0 until numEntries) {
-    val hits = wakes.zip(io.wakeUp).map { case (valid, w) => valid && w.bits.pdest === idx.U }
-    val hit  = hits.foldLeft(false.B)(_ || _)
-    val dep  =
-      if (hits.nonEmpty) Mux1H(PriorityEncoderOH(VecInit(hits).asUInt), nextWakeDependencies)
-      else 0.U.asTypeOf(dependencies(idx))
-    dependencies(idx) := IssueUtils.shiftLoadDependency(dependencies(idx))
-    when(allocMask(idx)) {
-      table(idx)        := busy
-      dependencies(idx) := 0.U.asTypeOf(dep)
-    }.elsewhen(wbMask(idx)) {
-      table(idx)        := ready
-      dependencies(idx) := 0.U.asTypeOf(dep)
-    }.elsewhen(hit) {
-      table(idx)        := ready
-      dependencies(idx) := dep
-    }.elsewhen(LoadShouldCancel(dependencies(idx), io.ldCancel)) {
-      table(idx) := busy
+    // A same-address Data0 cancellation can only suppress zero-latency
+    // producers. Prepare both priority results before that signal arrives.
+    def update(skipZero: Boolean): (Bool, Vec[UInt]) = {
+      val hits      = wakeMasks.map { case (dest, zero) => dest(idx) && !(skipZero.B && zero) }
+      val hit       = hits.foldLeft(false.B)(_ || _)
+      val oldDep    = dependencies(idx)
+      val chosen    = if (hits.isEmpty) oldDep else Mux1H(PriorityEncoderOH(VecInit(hits).asUInt), nextWakeDependencies)
+      val stillBusy = !hit && (table(idx) || LoadShouldCancel(oldDep, io.ldCancel))
+      (stillBusy, Mux(hit, chosen, IssueUtils.shiftLoadDependency(oldDep)))
     }
+    val (normalBusy, normalDep)                      = update(false)
+    val (retryBusy, retryDep)                        = update(true)
+    table(idx)        := allocMask(idx) || (!wbMask(idx) && Mux(cancelMask(idx), retryBusy, normalBusy))
+    dependencies(idx) := Mux(
+      allocMask(idx) || wbMask(idx),
+      0.U.asTypeOf(normalDep),
+      Mux(cancelMask(idx), retryDep, normalDep),
+    )
   }
   if (isInt) {
     table(0)        := ready

@@ -17,6 +17,21 @@ import ansercore.backend.issue.IssueUtils
 import ansercore.backend.rob.{RobParams, RobPtr}
 import ansercore.utils.AnsAddress
 
+/** Increment a byte address by one halfword or word without a variable addend. */
+private[backend] object PcStep {
+  def by(pc: UInt, bytes: Int): UInt          = {
+    require(bytes == 2 || bytes == 4)
+    val lo   = log2Ceil(bytes)
+    val bits = pc.asBools
+    VecInit(bits.indices.map { i =>
+      if (i < lo) bits(i)
+      else if (i == lo) !bits(i)
+      else bits(i) ^ pc(i - 1, lo).andR
+    }).asUInt
+  }
+  def sequential(pc: UInt, isRvc: Bool): UInt = Mux(isRvc, by(pc, 2), by(pc, 4))
+}
+
 /** Registers direct FTQ responses; no FTQ contents or allocation state are stored here. */
 class FrontendPcService(val params: BundleParams = BundleParams()) extends Module {
   require(params.pcWidth == 64 && params.xlen == 64)
@@ -60,7 +75,7 @@ class FrontendPcService(val params: BundleParams = BundleParams()) extends Modul
   val bpc = bytePc(bp.cfiPC)
   b.pc             := RegEnable(bpc, b.valid)
   b.predictedTaken := RegEnable(bp.taken, b.valid)
-  b.predictedNext  := RegEnable(Mux(bp.taken, bytePc(bp.target), bpc + Mux(b.isRvc, 2.U, 4.U)), b.valid)
+  b.predictedNext  := RegEnable(Mux(bp.taken, bytePc(bp.target), PcStep.sequential(bpc, b.isRvc)), b.valid)
 
   val q             = io.retire.bits
   val debug         = io.debugRead.bits
@@ -68,15 +83,18 @@ class FrontendPcService(val params: BundleParams = BundleParams()) extends Modul
   val queryOffset   = Mux(io.retire.valid, q.ftqOffset, debug.offset)
   val rp            = request(4, queryPtr, queryOffset, io.retire.valid || io.debugRead.valid)
   val pc            = bytePc(rp.cfiPC)
-  val next          = Mux(rp.taken, bytePc(rp.target), pc + Mux(q.isRvc, 2.U, 4.U))
+  val target        = bytePc(rp.target)
+  val plus2         = PcStep.by(pc, 2)
+  val plus4         = PcStep.by(pc, 4)
+  val next          = Mux(rp.taken, target, Mux(q.isRvc, plus2, plus4))
   val xretHit       = io.xretTarget.valid && io.xretTarget.bits.robIdx === q.robIdx && q.successor
   val faultValid    = RegInit(false.B)
   val faultTarget   = Reg(new FetchFaultTarget(params))
-  val faultKilled   = faultValid && IssueUtils.needFlush(faultTarget.robIdx, io.flush)
+  val faultKilled   = faultValid && IssueUtils.flushByIndex(faultTarget.robIdx, io.flush)
   val faultHit      = faultValid && !faultKilled && q.successor && faultTarget.robIdx === q.robIdx
   val faultConsumed = io.retire.valid && faultHit
   when(faultKilled || faultConsumed)(faultValid := false.B)
-  val faultArrives  = io.fetchFault.valid && !IssueUtils.needFlush(io.fetchFault.bits.robIdx, io.flush)
+  val faultArrives  = io.fetchFault.valid && !IssueUtils.flushByIndex(io.fetchFault.bits.robIdx, io.flush)
   val robParams     = RobParams.from(params)
   val incomingOlder = RobPtr
     .fromUInt(io.fetchFault.bits.robIdx, robParams)
@@ -87,12 +105,18 @@ class FrontendPcService(val params: BundleParams = BundleParams()) extends Modul
   }
   // Only the oldest target fault can reach retirement; its trap flushes all younger targets.
   val answer        = Mux(q.successor, Mux(faultHit, faultTarget.target, Mux(xretHit, io.xretTarget.bits.target, next)), pc)
-  val answerFault   = Mux(faultHit, faultTarget.cause, Mux(q.successor, AnsAddress.fetchFault(answer, io.fetchMode), 0.U))
-  io.response.valid           := RegNext(io.retire.valid, false.B)
-  io.response.bits            := RegEnable(answer, io.retire.valid)
-  io.responseFault            := RegEnable(answerFault, 0.U, io.retire.valid)
-  io.responseIsSequential     := RegEnable(q.successor && !faultHit && !xretHit && !rp.taken, io.retire.valid)
-  io.debugPc                  := pc
+  def check(address: UInt): UInt = AnsAddress.fetchFault(address, io.fetchMode)
+  val nextFault                  = Mux(rp.taken, check(target), Mux(q.isRvc, check(plus2), check(plus4)))
+  val successorFault             = Mux(xretHit, check(io.xretTarget.bits.target), nextFault)
+  val answerFault                = Mux(faultHit, faultTarget.cause, Mux(q.successor, successorFault, 0.U))
+  when(io.retire.valid && q.successor && !faultHit) {
+    assert(answerFault === check(answer), "retirement target and fetch fault selected different sources")
+  }
+  io.response.valid := RegNext(io.retire.valid, false.B)
+  io.response.bits := RegEnable(answer, io.retire.valid)
+  io.responseFault := RegEnable(answerFault, 0.U, io.retire.valid)
+  io.responseIsSequential := RegEnable(q.successor && !faultHit && !xretHit && !rp.taken, io.retire.valid)
+  io.debugPc := pc
   io.xretTargetConsumed.valid := io.retire.valid && xretHit
-  io.xretTargetConsumed.bits  := q.robIdx
+  io.xretTargetConsumed.bits := q.robIdx
 }

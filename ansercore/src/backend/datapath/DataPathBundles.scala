@@ -10,7 +10,7 @@ import chisel3._
 import chisel3.util._
 
 import ansercore.backend.Bundles._
-import ansercore.backend.issue.{ExuParams, IssueParams}
+import ansercore.backend.issue.{ExuParams, IssueHints, IssueParams}
 import ansercore.backend.rename.RenameRedirect
 
 /** Physical PRF read port and priority assigned to one source slot of an EXU. */
@@ -81,10 +81,11 @@ class DataPathToIqIO(val params: BundleParams = BundleParams()) extends Bundle {
   val data0Cancel = Vec(IssueParams.nExu, Bool())
 }
 
-class DataPathIO(val params: BundleParams = BundleParams()) extends Bundle {
+class DataPathIO(val params: BundleParams = BundleParams(), predecoded: Boolean = false) extends Bundle {
   val ldCancel = Input(Vec(params.loadPipelineWidth, new LoadCancel))
   val flush    = Flipped(Valid(new RenameRedirect(params)))
 
+  val hints  = Option.when(predecoded)(Input(Vec(IssueParams.nExu, new IssueHints)))
   val fromIQ = MixedVec(
     IssueParams.allExus.map(e =>
       Flipped(
@@ -100,6 +101,7 @@ class DataPathIO(val params: BundleParams = BundleParams()) extends Bundle {
     )
   )
 
+  val intSelect    = Option.when(predecoded)(Input(Vec(IssueParams.nIntWb, RegFileSelection.integer)))
   val intWriteBack = Vec(IssueParams.nIntWb, Flipped(new RegisterWriteBundle(params.physicalRegWidth, params.xlen)))
   val fpWriteBack  = Vec(IssueParams.nFpWb, Flipped(new RegisterWriteBundle(params.physicalRegWidth, params.xlen)))
 

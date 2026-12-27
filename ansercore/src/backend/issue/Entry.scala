@@ -27,8 +27,11 @@ class EntryIO(
   val iq:     IssueQueueParams,
   val isEnq:  Boolean,
 ) extends Bundle {
-  val enq      = Flipped(Valid(new EntryBundle(params, iq)))
-  val transSel = Input(Bool())
+  val enq        = Flipped(Valid(new EntryBundle(params, iq)))
+  val transSel   = Input(Bool())
+  // A transfer can coincide with WB. Carry its hits beside the selected payload.
+  val movedWb    = Option.when(!isEnq)(Input(UInt(iq.numSrc.W)))
+  val transferWb = Option.when(isEnq)(Output(UInt(iq.numSrc.W)))
 
   val flush = Input(Valid(new RenameRedirect(params)))
 
@@ -48,10 +51,13 @@ class EntryIO(
 
   val valid          = Output(Bool())
   val issued         = Output(Bool())
+  val nextValid      = Output(Bool())
+  val nextIssued     = Output(Bool())
   val canIssue       = Output(Bool())
   val fuType         = Output(FuType())
   val robIdx         = Output(UInt(params.robIndexWidth.W))
   val dataSources    = Vec(iq.numSrc, Output(DataSource()))
+  val forwardMask    = Output(UInt(IssueParams.zeroLatencySources.size.W))
   val exuSources     = Vec(iq.numSrc, Output(UInt(log2Ceil(params.maxExuCount + 1).W)))
   val loadDependency = Vec(params.loadPipelineWidth, Output(UInt(params.loadDependencyWidth.W)))
 
@@ -64,27 +70,77 @@ class EntryIO(
 
 /** Combinational hits: raw IQ hits drive selection; filtered hits update stored state. */
 class SrcWakeupInfo(val params: BundleParams) extends Bundle {
-  val iqRaw          = Bool()
-  val iqValid        = Bool()
-  val wb             = Bool()
-  val dependency     = Vec(params.loadPipelineWidth, UInt(params.loadDependencyWidth.W))
-  val nextDependency = Vec(params.loadPipelineWidth, UInt(params.loadDependencyWidth.W))
-  val exuSource      = UInt(log2Ceil(params.maxExuCount + 1).W)
+  val savedSource     = UInt(log2Ceil(params.maxExuCount + 1).W)
+  val savedDependency = Vec(params.loadPipelineWidth, UInt(params.loadDependencyWidth.W))
+  val nextCancelled   = Bool()
+  val loadCancelled   = Bool()
+  val zeroSources     = UInt(IssueParams.zeroLatencySources.size.W)
+  val iqRaw           = Bool()
+  val iqValid         = Bool()
+  val wb              = Bool()
+  val dependency      = Vec(params.loadPipelineWidth, UInt(params.loadDependencyWidth.W))
+  val nextDependency  = Vec(params.loadPipelineWidth, UInt(params.loadDependencyWidth.W))
+  val exuSource       = UInt(log2Ceil(params.maxExuCount + 1).W)
+}
+
+/** Only raw matches participate in age selection. Isolate the comparator array from the later cancellation and metadata
+  * selection logic.
+  */
+private[issue] class IssueMatch(params: BundleParams, iq: IssueQueueParams) extends Module {
+  val io    = IO(new Bundle {
+    val status = Input(Vec(iq.numSrc, new SrcStatus(params)))
+    val wake   = Input(Vec(iq.wakeupSourceExuIdx.size, Valid(new IqWakeUp(params))))
+    val hits   = Output(Vec(iq.numSrc, Vec(iq.wakeupSourceExuIdx.size, Bool())))
+    val ready  = Output(Bool())
+  })
+  val ready = io.status.zipWithIndex.map { case (src, s) =>
+    val int  = SrcType.isInteger(src.srcType)
+    val fp   = SrcType.isFloating(src.srcType)
+    val zero = int && src.psrc === 0.U
+    for ((e, i) <- iq.wakeupSourceExuIdx.zipWithIndex) {
+      val w = io.wake(i)
+      io.hits(s)(i) := iq.sourceCanWakeFrom(s, e).B && w.valid && !zero && w.bits.pdest === src.psrc &&
+        ((int && w.bits.intWen) || (fp && w.bits.fpWen))
+    }
+    !SrcType.isRegister(src.srcType) || zero || SourceState.isReady(src.srcState) ||
+    io.hits(s).foldLeft(false.B)(_ || _)
+  }
+  io.ready := ready.reduce(_ && _)
 }
 
 class Entry(
-  val params: BundleParams = BundleParams(),
-  val iq:     IssueQueueParams,
-  val isEnq:  Boolean,
+  val params:     BundleParams = BundleParams(),
+  val iq:         IssueQueueParams,
+  val isEnq:      Boolean,
+  captureHistory: Boolean      = false,
 ) extends Module {
   iq.validate(params)
-  val io         = IO(new EntryIO(params, iq, isEnq))
-  val validReg   = RegInit(false.B)
-  val entryReg   = Reg(new EntryBundle(params, iq))
-  val enqFire    = io.enq.valid && io.enqReady
-  val firstCycle = RegNext(enqFire, false.B)
-  val status     = entryReg.status
-  val flushed    = IssueUtils.needFlush(status.robIdx, io.flush)
+  val io       = IO(new EntryIO(params, iq, isEnq))
+  val validReg = RegInit(false.B)
+  // Keep the late writeback hit separate from the speculative payload
+  // across migration. Resolve it before any read of the new entry.
+  val written  = Reg(UInt(iq.numSrc.W))
+  val wbHits   = Wire(Vec(iq.numSrc, Bool()))
+  io.transferWb.foreach(_ := wbHits.asUInt)
+
+  private def applyWb(bits: EntryBundle): EntryBundle = {
+    val data = WireInit(bits)
+    for ((src, hit) <- data.status.srcStatus.zip(written.asBools)) {
+      when(hit) {
+        src.srcState          := SourceState.ready.U
+        src.dataSources       := DataSource.registerFile.U
+        src.exuSources        := 0.U
+        src.srcLoadDependency := 0.U.asTypeOf(src.srcLoadDependency)
+      }
+    }
+    data
+  }
+  val stored                                          = Reg(new EntryBundle(params, iq))
+  val entryReg                                        = applyWb(stored)
+  val enqFire                                         = io.enq.valid && io.enqReady
+  val firstCycle                                      = RegNext(enqFire, false.B)
+  val status                                          = entryReg.status
+  val flushed                                         = IssueUtils.flushByIndex(status.robIdx, io.flush)
 
   def shift(dep:      Vec[UInt]): Vec[UInt]                                  = IssueUtils.shiftLoadDependency(dep)
   def any(xs:         Seq[Bool]): Bool                                       = if (xs.isEmpty) false.B else VecInit(xs).asUInt.orR
@@ -94,38 +150,54 @@ class Entry(
       ((SrcType.isInteger(src.srcType) && intWen) || (SrcType.isFloating(src.srcType) && fpWen))
 
   def wakeupInfo(
-    slot:   Int,
-    src:    SrcStatus,
-    ws:     Vec[Valid[IqWakeUp]],
-    wb:     Vec[Valid[WbWakeUp]],
-    cancel: Vec[Bool],
-    ld:     Vec[LoadCancel],
+    slot:    Int,
+    src:     SrcStatus,
+    ws:      Vec[Valid[IqWakeUp]],
+    wb:      Vec[Valid[WbWakeUp]],
+    cancel:  Vec[Bool],
+    ld:      Vec[LoadCancel],
+    matches: Option[Seq[Bool]] = None,
   ): SrcWakeupInfo = {
     val result = WireInit(0.U.asTypeOf(new SrcWakeupInfo(params)))
-    val raw    = ws.zip(iq.wakeupSourceExuIdx).map { case (w, e) =>
+    val raw    = matches.getOrElse(ws.zip(iq.wakeupSourceExuIdx).map { case (w, e) =>
       if (iq.sourceCanWakeFrom(slot, e)) w.valid && srcMatch(src, w.bits.pdest, w.bits.intWen, w.bits.fpWen)
       else false.B
-    }
+    })
     if (raw.nonEmpty) {
-      val effective       = raw.zip(ws).zip(iq.wakeupSourceExuIdx).map { case ((hit, w), e) =>
-        hit && !(cancel(e) && w.bits.is0Lat) && !LoadShouldCancel(w.bits.loadDependency, ld)
+      val usable        = raw.zip(ws).map { case (hit, w) =>
+        hit && !LoadShouldCancel(w.bits.loadDependency, ld)
       }
-      val validHit        = any(effective)
+      val effective     = usable.zip(ws).zip(iq.wakeupSourceExuIdx).map { case ((hit, w), e) =>
+        hit && !(cancel(e) && w.bits.is0Lat)
+      }
+      val validHit      = any(effective)
       // Preserve the raw forwarding identity when every matching producer was cancelled.
-      val rawWinner       = PriorityEncoderOH(VecInit(raw).asUInt)
-      val effectiveWinner = PriorityEncoderOH(VecInit(effective).asUInt)
-      val winner          = Mux(validHit, effectiveWinner, rawWinner)
-      val w               = Mux1H(winner, ws.map(_.bits))
-      result.iqRaw          := any(raw)
-      result.iqValid        := validHit
-      result.dependency     := w.loadDependency
-      result.nextDependency := Mux1H(
-        winner,
-        ws.zip(iq.wakeupSourceExuIdx).map { case (wake, e) =>
-          IssueUtils.wakeupDependency(wake.bits.loadDependency, IssueParams.loadLane(e))
-        },
-      )
-      result.exuSource      := Mux1H(winner, iq.wakeupSourceExuIdx.map(e => (e + 1).U))
+      val rawWinner     = PriorityEncoderOH(VecInit(raw).asUInt)
+      val rawLoadCancel = Mux1H(rawWinner, ws.map(w => LoadShouldCancel(w.bits.loadDependency, ld)))
+      result.loadCancelled := rawLoadCancel
+      val winner = VecInit(effective.indices.map { i =>
+        val earlier = any(effective.take(i))
+        (effective(i) && !earlier) || (rawWinner(i) && !validHit)
+      }).asUInt
+      result.zeroSources := VecInit(IssueParams.zeroLatencySources.map { e =>
+        val index = iq.wakeupSourceExuIdx.indexOf(e)
+        if (index >= 0 && iq.sourceCanWakeFrom(slot, e)) winner(index) else false.B
+      }).asUInt
+      val w      = Mux1H(winner, ws.map(_.bits))
+      result.iqRaw      := any(raw)
+      result.iqValid    := validHit
+      result.dependency := w.loadDependency
+      val shifted  = ws.zip(iq.wakeupSourceExuIdx).map { case (wake, e) =>
+        IssueUtils.wakeupDependency(wake.bits.loadDependency, IssueParams.loadLane(e))
+      }
+      // Stored state never consumes a cancelled producer. Its mux need
+      // not wait for the fallback to the first raw forwarding match.
+      val accepted = PriorityEncoderOH(VecInit(effective).asUInt)
+      result.savedSource     := Mux1H(accepted, iq.wakeupSourceExuIdx.map(e => (e + 1).U))
+      result.savedDependency := Mux1H(accepted, shifted)
+      result.nextDependency  := Mux1H(winner, shifted)
+      result.nextCancelled   := Mux1H(winner, shifted.map(dep => LoadShouldCancel(dep, io.ldCancel)))
+      result.exuSource       := Mux1H(winner, iq.wakeupSourceExuIdx.map(e => (e + 1).U))
     }
     result.wb := any(wb.map(w => w.valid && srcMatch(src, w.bits.pdest, w.bits.intWen, w.bits.fpWen)))
     result
@@ -138,7 +210,26 @@ class Entry(
     s       <- 0 until iq.numSrc
   } {
     val src     = status.srcStatus(s)
-    val hist    = wakeupInfo(s, src, history.iqWakeup, history.wb, history.data0Cancel, history.loadCancel)
+    val ref     = wakeupInfo(s, src, history.iqWakeup, history.wb, history.data0Cancel, history.loadCancel)
+    // Compare the incoming physical address at enqueue. A load can still
+    // be cancelled one cycle later, so recheck the aged dependency then.
+    val hist    = if (captureHistory) {
+      val incoming = io.enq.bits.status.srcStatus(s)
+      val hit      = wakeupInfo(s, incoming, io.wakeUpFromIQ, io.wakeUpFromWB, io.data0Cancel, io.ldCancel)
+      val saved    = RegNext(hit)
+      val event    = WireInit(saved)
+      event.nextCancelled := LoadShouldCancel(saved.nextDependency, io.ldCancel)
+      when(firstCycle) {
+        assert(event.wb === ref.wb && event.iqValid === ref.iqValid, "enqueue wakeup validity changed")
+        when(ref.iqValid) {
+          assert(
+            event.exuSource === ref.exuSource && event.nextDependency === ref.nextDependency,
+            "enqueue wakeup identity changed",
+          )
+        }
+      }
+      event
+    } else ref
     val histDep = hist.nextDependency
     when(firstCycle) {
       when(hist.wb) {
@@ -146,7 +237,7 @@ class Entry(
         currentStatus.srcStatus(s).dataSources       := DataSource.registerFile.U
         currentStatus.srcStatus(s).exuSources        := 0.U
         currentStatus.srcStatus(s).srcLoadDependency := 0.U.asTypeOf(histDep)
-      }.elsewhen(hist.iqValid && !LoadShouldCancel(histDep, io.ldCancel)) {
+      }.elsewhen(hist.iqValid && !hist.nextCancelled) {
         currentStatus.srcStatus(s).srcState          := SourceState.ready.U
         currentStatus.srcStatus(s).dataSources       := DataSource.bypass.U
         currentStatus.srcStatus(s).exuSources        := hist.exuSource
@@ -155,7 +246,7 @@ class Entry(
     }
   }
 
-  val selResp      = WireDefault(0.U.asTypeOf(Valid(new IssueEntryResponse(params))))
+  val selResp          = WireDefault(0.U.asTypeOf(Valid(new IssueEntryResponse(params))))
   when(validReg && status.issued) {
     when(status.issueTimer === IssueTimer.data0.U) {
       selResp := (if (iq.numDeq == 1) io.data0Resp(0) else io.data0Resp(status.deqPortIdx))
@@ -189,25 +280,43 @@ class Entry(
       assert(waiting, "LSU feedback must terminate a pending IQ attempt exactly once")
     }
   }
-  val respSuccess  = selResp.valid && IssueRespType.isSuccess(selResp.bits.resp)
-  val respBlock    = selResp.valid && IssueRespType.isBlocked(selResp.bits.resp)
-  val entryUpdate  = WireInit(entryReg)
+  val respSuccess      = selResp.valid && IssueRespType.isSuccess(selResp.bits.resp)
+  val respBlock        = selResp.valid && IssueRespType.isBlocked(selResp.bits.resp)
+  val entryUpdate      = WireInit(entryReg)
+  private val rawMatch = Module(new IssueMatch(params, iq))
+  rawMatch.io.status := currentStatus.srcStatus
+  rawMatch.io.wake   := io.wakeUpFromIQ
   val issueStatus  = WireInit(currentStatus)
   val sourceReady  = Wire(Vec(iq.numSrc, Bool()))
+  val forwardMasks = Wire(Vec(iq.numSrc, UInt(IssueParams.zeroLatencySources.size.W)))
   val cancelSource = Wire(Vec(iq.numSrc, Bool()))
 
   for (s <- 0 until iq.numSrc) {
     val src           = currentStatus.srcStatus(s)
     val next          = entryUpdate.status.srcStatus(s)
     val out           = issueStatus.srcStatus(s)
-    val wake          = wakeupInfo(s, src, io.wakeUpFromIQ, io.wakeUpFromWB, io.data0Cancel, io.ldCancel)
+    val wake          =
+      wakeupInfo(s, src, io.wakeUpFromIQ, io.wakeUpFromWB, io.data0Cancel, io.ldCancel, Some(rawMatch.io.hits(s)))
     val inherentReady = !SrcType.isRegister(src.srcType) || zeroSource(src)
     val oldLoadCancel = LoadShouldCancel(src.srcLoadDependency, io.ldCancel)
     val issueDep      = Mux(wake.iqRaw, wake.dependency, src.srcLoadDependency)
-    cancelSource(s) := !inherentReady && LoadShouldCancel(issueDep, io.ldCancel)
+    // An effective hit has already passed the load cancellation test. If all
+    // matches failed, use the raw priority winner, including its dependency.
+    val pendingCancel = Mux(wake.iqRaw, wake.loadCancelled, !inherentReady && oldLoadCancel)
+    cancelSource(s) := pendingCancel && !wake.iqValid
+    when(validReg) {
+      assert(
+        cancelSource(s) === (!inherentReady && LoadShouldCancel(issueDep, io.ldCancel)),
+        "issue cancellation does not match the selected dependency",
+      )
+    }
     sourceReady(s)  := inherentReady || SourceState.isReady(src.srcState) || wake.iqRaw
 
     // Current raw hits preserve the forwarding producer identity; the consumer's data0 blocks zero-latency failures.
+    val saved = VecInit(
+      IssueParams.zeroLatencySources.map(e => DataSource.readForward(src.dataSources) && src.exuSources === (e + 1).U)
+    )
+    forwardMasks(s)       := Mux(wake.iqRaw, wake.zeroSources, saved.asUInt)
     out.dataSources       := Mux(wake.iqRaw, DataSource.forward.U, src.dataSources)
     out.exuSources        := Mux(wake.iqRaw, wake.exuSource, src.exuSources)
     out.srcLoadDependency := Mux(
@@ -217,61 +326,61 @@ class Entry(
     )
 
     next                   := src
+    wbHits(s)              := wake.wb
     next.srcState          := Mux(
-      inherentReady || wake.wb || wake.iqValid,
+      inherentReady || wake.iqValid,
       SourceState.ready.U,
       Mux(oldLoadCancel, SourceState.waiting.U, src.srcState),
     )
     next.dataSources       := Mux(
-      wake.wb,
-      DataSource.registerFile.U,
-      Mux(
-        wake.iqValid,
-        DataSource.bypass.U,
-        Mux(
-          DataSource.readForward(src.dataSources),
-          DataSource.bypass.U,
-          Mux(DataSource.readBypass(src.dataSources), DataSource.registerFile.U, src.dataSources),
-        ),
-      ),
+      wake.iqValid || DataSource.readForward(src.dataSources),
+      DataSource.bypass.U,
+      Mux(DataSource.readBypass(src.dataSources), DataSource.registerFile.U, src.dataSources),
     )
-    next.exuSources        := Mux(wake.wb, 0.U, Mux(wake.iqValid, wake.exuSource, src.exuSources))
+    next.exuSources        := wake.savedSource | Mux(wake.iqValid, 0.U, src.exuSources)
     next.srcLoadDependency := Mux(
-      inherentReady || wake.wb,
+      inherentReady,
       0.U.asTypeOf(issueDep),
-      Mux(wake.iqValid, wake.nextDependency, shift(src.srcLoadDependency)),
+      VecInit(wake.savedDependency.zip(shift(src.srcLoadDependency)).map { case (hit, old) =>
+        hit | Mux(wake.iqValid, 0.U, old)
+      }),
     )
+    when(validReg && wake.iqValid) {
+      assert(
+        wake.savedSource === wake.exuSource && wake.savedDependency.asUInt === wake.nextDependency.asUInt,
+        "the saved producer differs from the forwarded producer",
+      )
+    }
   }
   val anyLoadCancel = cancelSource.asUInt.orR
-  val issuedNext    = Mux(respBlock || anyLoadCancel, false.B, Mux(io.deqSel, true.B, status.issued))
+  val continuing    = status.issued && !respBlock && !anyLoadCancel
+  val issuedNext    = continuing || (io.deqSel && !respBlock && !anyLoadCancel)
+  val advance       = continuing && status.issueTimer =/= IssueTimer.saturated.U
+  val nextTimer     = Mux(advance, status.issueTimer +% 1.U, IssueTimer.saturated.U)
   entryUpdate.status.issued     := issuedNext
   entryUpdate.status.hasIssued  := status.hasIssued || io.deqSel
-  entryUpdate.status.issueTimer := Mux(
-    io.deqSel,
-    IssueTimer.data0.U,
-    Mux(
-      issuedNext && status.issued,
-      Mux(status.issueTimer === IssueTimer.saturated.U, status.issueTimer, status.issueTimer + 1.U),
-      IssueTimer.saturated.U,
-    ),
-  )
-  entryUpdate.status.deqPortIdx := Mux(io.deqSel, io.deqPortIdxWrite, Mux(issuedNext, status.deqPortIdx, 0.U))
+  entryUpdate.status.issueTimer := Mux(io.deqSel, IssueTimer.data0.U, nextTimer)
+  entryUpdate.status.deqPortIdx := Mux(io.deqSel, io.deqPortIdxWrite, Mux(continuing, status.deqPortIdx, 0.U))
 
+  io.nextValid  := enqFire || (validReg && !flushed && !(respSuccess && !anyLoadCancel) && !io.transSel)
+  io.nextIssued := Mux(enqFire, io.enq.bits.status.issued, issuedNext)
+  validReg      := io.nextValid
+  written       := Mux(enqFire, io.movedWb.getOrElse(0.U), wbHits.asUInt)
   when(enqFire) {
-    entryReg := io.enq.bits
-    validReg := true.B
+    stored := io.enq.bits
   }.otherwise {
-    entryReg := entryUpdate
-    when(flushed || (respSuccess && !anyLoadCancel) || io.transSel)(validReg := false.B)
+    stored := entryUpdate
   }
 
   io.valid  := validReg
   io.issued := status.issued
-  val canIssueBypass = sourceReady.asUInt.andR && !status.issued
+  val canIssueBypass = rawMatch.io.ready && !status.issued
+  when(validReg)(assert(rawMatch.io.ready === sourceReady.asUInt.andR, "raw readiness mismatch"))
   io.canIssue          := validReg && canIssueBypass && !flushed
   io.fuType            := status.fuType
   io.robIdx            := status.robIdx
   io.dataSources       := VecInit(issueStatus.srcStatus.map(_.dataSources))
+  io.forwardMask       := forwardMasks.reduce(_ | _)
   io.exuSources        := VecInit(issueStatus.srcStatus.map(_.exuSources))
   io.loadDependency    := IssueUtils.mergeLoadDependency(issueStatus.srcStatus.map(_.srcLoadDependency))
   io.entry.valid       := validReg
@@ -279,6 +388,17 @@ class Entry(
   io.entry.bits.status := issueStatus
   io.transEntry.valid  := validReg && !flushed && !status.issued
   io.transEntry.bits   := entryUpdate
+  if (isEnq) {
+    // Only an unissued entry migrates. Prepare its timer and port directly
+    // from this attempt without shifting an older outstanding transaction.
+    val moved = io.transEntry.bits.status
+    moved.issued     := io.deqSel && !anyLoadCancel
+    moved.issueTimer := Mux(io.deqSel, IssueTimer.data0.U, IssueTimer.saturated.U)
+    moved.deqPortIdx := Mux(io.deqSel, io.deqPortIdxWrite, 0.U)
+    when(io.transEntry.valid) {
+      assert(io.transEntry.bits.asUInt === entryUpdate.asUInt, "migration changed the issue state")
+    }
+  }
   io.enqReady          := !validReg || io.transSel
   io.cancelBypass      := validReg && anyLoadCancel
   io.isFirstIssue      := !status.hasIssued

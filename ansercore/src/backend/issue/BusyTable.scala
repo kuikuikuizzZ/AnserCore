@@ -21,8 +21,7 @@ class FuBusyTableWrite(
   require(fuLatencyMap.values.forall(lat => lat >= 0 && lat < tableSize), "FU latency exceeds busy-table capacity")
 
   val io = IO(new Bundle {
-    val deqValid  = Input(Bool())
-    val deqFuType = Input(FuType())
+    val reserve   = Input(UInt(tableSize.W))
     val data0Resp = Flipped(Valid(new IssueEntryResponse()))
     val data1Resp = Flipped(Valid(new IssueEntryResponse()))
     val busyTable = Output(UInt(tableSize.W))
@@ -38,7 +37,6 @@ class FuBusyTableWrite(
       latMapped.getOrElse(lat, Seq.empty).map(f => fuType === f.U).foldLeft(false.B)(_ || _)
     }).asUInt
 
-  val deqMatch   = matchVec(io.deqFuType)
   val data0Match = matchVec(io.data0Resp.bits.fuType)
   val data1Match = matchVec(io.data1Resp.bits.fuType)
 
@@ -46,7 +44,7 @@ class FuBusyTableWrite(
   val data1Fail = io.data1Resp.valid && IssueRespType.isBlocked(io.data1Resp.bits.resp)
 
   val shift           = (table >> 1).asUInt
-  val deqSetShift     = Mux(io.deqValid, deqMatch >> 1, 0.U(tableSize.W))
+  val deqSetShift     = io.reserve >> 1
   val data0ClearShift = Mux(data0Fail, data0Match >> 2, 0.U(tableSize.W))
   val data1ClearShift = Mux(data1Fail, data1Match >> 3, 0.U(tableSize.W))
 

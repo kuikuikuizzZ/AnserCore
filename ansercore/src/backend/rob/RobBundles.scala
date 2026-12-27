@@ -244,6 +244,8 @@ class RobIO(val params: BundleParams, val config: RobParams) extends Bundle {
   val flushAccepted          = Input(Bool())
   val preciseBoundaryPending = Output(Bool())
   val nonSpecHead            = Output(Valid(UInt(params.robIndexWidth.W)))
+  // An issued maintenance request cannot consume this cycle's admission bypass.
+  val maintenanceHeadReady   = Output(Bool())
   val enq                    = new RobEnqIO(params)
   val writeback              = Input(
     MixedVec(

@@ -68,13 +68,13 @@ class RobEnqIO(val params: BundleParams = BundleParams()) extends Bundle {
   val canAcceptForDispatch = Output(Bool())
   val isEmpty              = Output(Bool())
   val needAlloc            = Input(Vec(params.renameWidth, Bool()))
+  // A candidate satisfies all non-ROB conditions. Only valid && canAcceptForDispatch allocates.
   val req                  = Input(Vec(params.renameWidth, Valid(new RobAdmission(params))))
 }
 
 /** LSQ enqueue interface from LSQ's viewpoint. */
 class LsqEnqIO(val params: BundleParams = BundleParams()) extends Bundle {
   val canAccept = Output(Bool())
-  val needAlloc = Input(Vec(params.renameWidth, UInt(2.W)))
   val req       = Input(Vec(params.renameWidth, Valid(new LsqAllocRequest(params))))
   val iqAccept  = Input(Vec(params.renameWidth, Bool()))
   val resp      = Output(Vec(params.renameWidth, new LSIdx(params)))

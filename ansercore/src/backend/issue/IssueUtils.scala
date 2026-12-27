@@ -52,4 +52,20 @@ object IssueUtils {
 
   def isLoadCancelled(deps: Vec[UInt], ldCancel: Vec[LoadCancel]): Bool =
     LoadShouldCancel(deps, ldCancel)
+
+  // Same modular order as isYounger for equal-width ROB indices. Compare the
+  // low bits in parallel with generation equality on late scheduler paths.
+  private def youngerByIndex(robIdx: UInt, redirectRobIdx: UInt): Bool = {
+    val flag = robIdx.getWidth - 1
+    val a    = robIdx(flag - 1, 0)
+    val b    = redirectRobIdx(flag - 1, 0)
+    // Equality across opposite generations is exactly half a ring away.
+    Mux(robIdx(flag) === redirectRobIdx(flag), a > b, a < b)
+  }
+
+  def flushByIndex(robIdx: UInt, redirect: Valid[RenameRedirect]): Bool = {
+    val younger = youngerByIndex(robIdx, redirect.bits.robIdx)
+    val itself  = redirect.bits.flushItself && robIdx === redirect.bits.robIdx
+    redirect.valid && (younger || itself)
+  }
 }

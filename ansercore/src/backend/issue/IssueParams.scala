@@ -727,6 +727,10 @@ object IssueParams {
   )
 
   // ---- global counts ----
+  // The bit order on this bus is shared by issue and Data0. Other producers
+  // can never contribute to cancellation of a zero-latency forward.
+  val zeroLatencySources           = allExus.filter(_.fuLatencyMap.values.exists(_ == 0)).map(_.exuIdx)
+  require(zeroLatencySources.nonEmpty, "issue topology needs a zero-latency forward source")
   val nExu: Int                    = allExus.size
   require(allExus.count(_.splitUncertain) == 1, "one shared scalar issue owner is supported")
   val uncertainOwner: ExuParams    = allExus.find(_.splitUncertain).get

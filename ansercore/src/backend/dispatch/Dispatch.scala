@@ -26,6 +26,8 @@ class DispatchIO(val params: BundleParams = BundleParams()) extends Bundle {
   val renameIn        = Input(Vec(laneCount, Valid(new DispatchPreselect)))
   val fromRename      = Vec(laneCount, Flipped(Decoupled(new DynInst(params))))
   val toRenameAllFire = Output(Bool())
+  // All conditions except the joint ROB/RAB reservation, for the upstream hold mux.
+  val localGroupReady = Output(Bool())
   val redirect        = Input(Valid(new RenameRedirect(params)))
 
   val toIssueQueues = Vec(iqSum, Decoupled(new ScheduleRequest(params)))
@@ -61,8 +63,6 @@ class Dispatch(val params: BundleParams = BundleParams()) extends Module {
   val io = IO(new DispatchIO(params))
 
   def fuBit(fu: Int): Int = Integer.numberOfTrailingZeros(fu)
-
-  io.toRenameAllFire := io.fromRename.map(x => !x.valid || x.fire).reduce(_ && _)
 
   // ---- BusyTable ----
   val intBusyTable = Module(
@@ -182,19 +182,11 @@ class Dispatch(val params: BundleParams = BundleParams()) extends Module {
   lsqCtrl.io.redirect := io.redirect
   lsqCtrl.io.fromMem  := io.fromMem
   for (i <- 0 until width) {
-    val fire     = io.fromRename(i).fire
-    val fuType   = io.fromRename(i).bits.fuType
-    val isMem    = FuType.isMemory(fuType)
-    val isAtomic = FuType.isAtomic(fuType)
-
-    lsqCtrl.io.enq.needAlloc(i) := Mux(
-      !fire,
-      0.U,
-      Mux(isMem, Mux(isAtomic, 2.U, 1.U), 0.U),
-    )
-    lsqCtrl.io.enq.req(i).valid := fire && isMem
+    val in = io.fromRename(i)
+    // The allocator prepares indices for all candidates. Only the accepted prefix owns slots.
+    lsqCtrl.io.enq.req(i).valid := in.valid && FuType.isMemory(in.bits.fuType)
     lsqCtrl.io.enq.req(i).bits.fromDyn(io.fromRename(i).bits)
-    lsqCtrl.io.enq.iqAccept(i)  := !io.fromRename(i).valid || fire
+    lsqCtrl.io.enq.iqAccept(i)  := !in.valid || in.ready
 
     fromRenameUpdate(i).bits.lqIdx := lsqCtrl.io.enq.resp(i).lqIdx
     fromRenameUpdate(i).bits.sqIdx := lsqCtrl.io.enq.resp(i).sqIdx
@@ -216,14 +208,8 @@ class Dispatch(val params: BundleParams = BundleParams()) extends Module {
     groupHits(g)(i) := io.renameIn(i).valid && sel
   }
 
-  // Count earlier uops of this group to assign the load-balancing rank.
-  val groupCounts = Wire(Vec(groups.size, Vec(width, UInt(log2Up(width).W))))
-  for (g <- groups.indices) {
-    groupCounts(g)(0) := 0.U
-    for (i <- 1 until width) {
-      groupCounts(g)(i) := groupCounts(g)(i - 1) + groupHits(g)(i - 1).asUInt
-    }
-  }
+  // Each lane independently counts its older peers, before load ranking finishes.
+  val groupCounts = groups.indices.map(g => (0 until width).map(i => PopCount(groupHits(g).take(i))))
 
   // Break ties toward lower indices: lower rows use <= and higher rows use <; row PopCount ranks the dequeue port.
   val compareMatrix: Seq[Seq[Seq[Bool]]] = groups.map { group =>
@@ -243,29 +229,27 @@ class Dispatch(val params: BundleParams = BundleParams()) extends Module {
     Seq.tabulate(n, n)((rank, m) => PopCount(compareMatrix(g)(m)) === (n - 1 - rank).U)
   }
 
-  // Map rank to dequeue port, then to the IQ owning that port.
-  val iqAtRank: Seq[Vec[UInt]] = groups.indices.map { g =>
-    val n = groups(g).exuIdx.size
-    VecInit(
-      Seq.tabulate(n)(rank => Mux1H(iqSort(g)(rank).zip(groups(g).exuIdx.map(e => DispatchParams.exuToIQ(e).U))))
-    )
-  }
-
+  // Keep the rank one-hot through the static EXU-to-IQ mapping.
   val laneIQSelect = Wire(Vec(width, Vec(iqNum, Bool())))
   for (i <- 0 until width) {
-    val chosenPerGroup = groups.indices.map { g =>
-      val n    = groups(g).exuIdx.size
-      val cnt  = groupCounts(g)(i)
-      val rank = Mux(cnt >= n.U, cnt - n.U, cnt)
-      iqAtRank(g)(rank(log2Up(n) - 1, 0))
-    }
-    val singleHits     = singles.map { case (fu, exu) =>
-      (io.renameIn(i).bits.fuType(fuBit(fu)), DispatchParams.exuToIQ(exu).U)
+    val multi  = groups.indices.map { g =>
+      val exits  = groups(g).exuIdx
+      val rankOH = exits.indices.map { rank =>
+        (rank until width by exits.size).map(k => groupCounts(g)(i) === k.U).foldLeft(false.B)(_ || _)
+      }
+      val lanes  = exits.indices.map { m =>
+        val selected = exits.indices.map(rank => rankOH(rank) && iqSort(g)(rank)(m)).reduce(_ || _)
+        (groupHits(g)(i) && selected, DispatchParams.exuToIQ(exits(m)))
+      }
+      lanes
+    }.flatten
+    val single = singles.map { case (fu, exu) =>
+      (io.renameIn(i).bits.fuType(fuBit(fu)), DispatchParams.exuToIQ(exu))
     }
     for (iq <- 0 until iqNum) {
-      val multiHit  = groups.indices.map(g => groupHits(g)(i) && chosenPerGroup(g) === iq.U).reduce(_ || _)
-      val singleHit = singleHits.map { case (hit, target) => hit && target === iq.U }.reduce(_ || _)
-      laneIQSelect(i)(iq) := multiHit || singleHit
+      laneIQSelect(i)(iq) := (multi ++ single)
+        .collect { case (hit, target) if target == iq => hit }
+        .foldLeft(false.B)(_ || _)
     }
   }
 
@@ -338,27 +322,54 @@ class Dispatch(val params: BundleParams = BundleParams()) extends Module {
     (!storeCount(i).orR || lsqCtrl.io.sqFreeCount > storeCount(i))
   })
 
-  val thisCanActualOut = Wire(Vec(width, Bool()))
+  val resourcesReady = !io.redirect.valid && io.enqRob.canAcceptForDispatch && lsqCanAccept
+  val localReady     = (0 until width).map(i => allowDispatch(i) && !blockedByWaitForward(i) && notBlockedByPrevious(i))
   for (i <- 0 until width) {
-    thisCanActualOut(i) := !io.redirect.valid && !blockedByWaitForward(i) &&
-      notBlockedByPrevious(i) && io.enqRob.canAcceptForDispatch
+    val in = io.fromRename(i)
+    in.ready                  := resourcesReady && localReady(i) && !uopBlockByIQ(i)
+    fromRenameUpdate(i).valid := in.fire && !in.bits.eliminatedMove && !in.bits.hasException
+    when(in.fire) {
+      assert(
+        io.fromRename.take(i).map(r => !r.valid || r.ready).foldLeft(true.B)(_ && _),
+        "dispatch skipped an older lane",
+      )
+    }
   }
 
-  // Whole-group handshake.
-  for (i <- 0 until width) {
-    val fire = allowDispatch(i) && !uopBlockByIQ(i) && thisCanActualOut(i) && lsqCanAccept
-    io.fromRename(i).ready    := fire
-    fromRenameUpdate(i).valid := io.fromRename(i).valid && fire &&
-      !io.fromRename(i).bits.eliminatedMove && !io.fromRename(i).bits.hasException
-  }
+  // Compute the group grant alongside individual grants. An empty group can
+  // always be replaced, including cycles when a shared resource is blocked.
+  val valid        = io.fromRename.map(_.valid)
+  val noLocalBlock = valid.indices.map(i => !valid(i) || localReady(i)).reduce(_ && _)
+  // The group needs only the longest live prefix. Stale selections above
+  // its final valid lane must not reserve ports.
+  val livePrefix   = valid.indices.map(i => valid.drop(i).reduce(_ || _))
+  val noIqBlock    = (0 until iqNum)
+    .map { iq =>
+      val requests  = valid.indices.map(i => livePrefix(i) && uopSelIQ(i)(iq))
+      val ports     = DispatchParams.iqList(iq).numEnq
+      val available = (0 until ports)
+        .map(e => !PopCount.atLeast(e + 1, requests) || io.toIssueQueues(DispatchParams.iqEnqPort(iq, e)).ready)
+      !PopCount.atLeast(ports + 1, requests) && available.reduce(_ && _)
+    }
+    .reduce(_ && _)
+  io.localGroupReady := !io.redirect.valid && lsqCanAccept && noLocalBlock && noIqBlock
+  io.toRenameAllFire := !VecInit(valid).asUInt.orR || (resourcesReady && noLocalBlock && noIqBlock)
+  assert(
+    io.toRenameAllFire === io.fromRename.map(in => !in.valid || in.fire).reduce(_ && _),
+    "group admission must match per-lane handshakes",
+  )
 
   // ROB and LSQ enqueue.
   for (i <- 0 until width) {
     val req = io.fromRename(i)
     io.enqRob.needAlloc(i) := io.fromRename(i).valid
-    io.enqRob.req(i).valid := io.fromRename(i).fire
+    io.enqRob.req(i).valid := req.valid && !io.redirect.valid && lsqCanAccept && localReady(i) && !uopBlockByIQ(i)
+    assert(
+      (io.enqRob.req(i).valid && io.enqRob.canAcceptForDispatch) === req.fire,
+      "ROB and dispatch accepted different lanes",
+    )
     io.enqRob.req(i).bits.fromDyn(req.bits)
-    when(io.enqRob.req(i).valid && io.enqRob.req(i).bits.group.retireCount > 1.U) {
+    when(req.fire && io.enqRob.req(i).bits.group.retireCount > 1.U) {
       assert(
         ansercore.backend.RetireGroupingPolicy.safe(req.bits),
         "unsafe multi-instruction ROB group",
@@ -374,10 +385,13 @@ class Dispatch(val params: BundleParams = BundleParams()) extends Module {
     e  <- 0 until DispatchParams.iqList(iq).numEnq
   } {
     val port = DispatchParams.iqEnqPort(iq, e)
-    val oh   = VecInit((0 until width).map(i => uopSelIQMatrix(i)(iq) === (e + 1).U))
-    val hit  = oh.asUInt.orR
-    io.toIssueQueues(port).bits  := PriorityMux(oh, fromRenameUpdate.map(_.bits))
-    io.toIssueQueues(port).valid := Mux(hit, PriorityMux(oh, fromRenameUpdate.map(_.valid)), false.B)
+    val oh   = VecInit((0 until width).map { i =>
+      val earlier = uopSelIQ.take(i).map(_(iq))
+      uopSelIQ(i)(iq) && PopCount(earlier) === e.U
+    })
+    assert(PopCount(oh) <= 1.U, "enqueue slot has multiple owners")
+    io.toIssueQueues(port).bits := Mux1H(oh, fromRenameUpdate.map(_.bits))
+    io.toIssueQueues(port).valid := (oh.asUInt & VecInit(fromRenameUpdate.map(_.valid)).asUInt).orR
   }
 
   // ---- debug ----
@@ -391,6 +405,6 @@ class Dispatch(val params: BundleParams = BundleParams()) extends Module {
   io.debug.uopSelIQ              := uopSelIQ
   io.debug.uopSelIQMatrix        := uopSelIQMatrix
   io.debug.fromRenameUpdateValid := VecInit((0 until width).map(i => fromRenameUpdate(i).valid))
-  io.debug.enqRobReqValid        := VecInit((0 until width).map(i => io.enqRob.req(i).valid))
+  io.debug.enqRobReqValid        := VecInit(io.fromRename.map(_.fire))
   io.debug.toIssueQueuesValid    := VecInit((0 until enqSum).map(p => io.toIssueQueues(p).valid))
 }

@@ -18,7 +18,7 @@ class LsqEnqCtrlIO(val params: BundleParams = BundleParams()) extends Bundle {
   val redirect = Input(Valid(new RenameRedirect(params)))
   val fromMem  = Input(new MemToDispatchBundle(params))
 
-  /** Dispatch drives needAlloc/req/iqAccept and receives canAccept/resp. */
+  /** Dispatch drives req/iqAccept and receives canAccept/resp. */
   val enq = new LsqEnqIO(params)
 
   /** Registered requests sent to LSQ. */
@@ -29,9 +29,8 @@ class LsqEnqCtrlIO(val params: BundleParams = BundleParams()) extends Bundle {
 }
 
 class LsqEnqCtrl(val params: BundleParams = BundleParams()) extends Module {
-  val width      = params.renameWidth
-  val ptrWidth   = params.queueIndexWidth
-  val allocWidth = log2Up(width + 1)
+  val width    = params.renameWidth
+  val ptrWidth = params.queueIndexWidth
 
   val io = IO(new LsqEnqCtrlIO(params))
 
@@ -48,26 +47,27 @@ class LsqEnqCtrl(val params: BundleParams = BundleParams()) extends Module {
     r.valid && r.bits.allocate(1)
   })
 
-  val lqCum = Wire(Vec(width + 1, UInt(allocWidth.W)))
-  val sqCum = Wire(Vec(width + 1, UInt(allocWidth.W)))
-  lqCum(0) := 0.U
-  sqCum(0) := 0.U
-  for (i <- 0 until width) {
-    lqCum(i + 1) := lqCum(i) + needLQ(i).asUInt
-    sqCum(i + 1) := sqCum(i) + needSQ(i).asUInt
+  // Port allocation is a prefix. Candidate offsets can therefore be
+  // computed from request types independently of the final admission grant.
+  val accepted                            = io.enq.iqAccept
+  val stop                                = PriorityEncoderOH(VecInit(accepted.map(!_) :+ true.B).asUInt)
+  def offsets(need: Vec[Bool]): Seq[UInt] = (0 to width).map(i => PopCount(need.take(i)))
+  val lqCum                               = offsets(needLQ)
+  val sqCum                               = offsets(needSQ)
+  val lqAllocNum                          = Mux1H(stop, lqCum)
+  val sqAllocNum                          = Mux1H(stop, sqCum)
+  val acceptedMem                         = io.enq.req.zip(accepted).map { case (r, ok) => r.valid && ok }
+  for (i <- 1 until width) {
+    when(acceptedMem(i)) {
+      assert(accepted.take(i).reduce(_ && _), "LSQ allocation skipped a blocked dispatch lane")
+    }
   }
-
-  // Count only the accepted IQ prefix, stopping at the first unaccepted lane.
-  val blockVec   = io.enq.iqAccept.map(!_) :+ true.B
-  val lqAllocNum = PriorityMux(blockVec, lqCum)
-  val sqAllocNum = PriorityMux(blockVec, sqCum)
-
   io.lqFreeCount := lqCounter
   io.sqFreeCount := sqCounter
 
   val t1Redirect = RegNext(io.redirect.valid, false.B)
   val t2Redirect = RegNext(t1Redirect, false.B)
-  val t2Update   = t2Redirect && !VecInit(io.enq.needAlloc.map(_.orR)).asUInt.orR
+  val t2Update   = t2Redirect && !VecInit(acceptedMem).asUInt.orR
   val t3Update   = RegNext(t2Update, false.B)
   val t3LqCancel = RegEnable(io.fromMem.lqCancelCnt, t2Update)
   val t3SqCancel = RegEnable(io.fromMem.sqCancelCnt, t2Update)
@@ -78,18 +78,25 @@ class LsqEnqCtrl(val params: BundleParams = BundleParams()) extends Module {
     sqPtr     := sqPtr - t3SqCancel
     sqCounter := sqCounter + io.fromMem.scommit + t3SqCancel
   }.elsewhen(!io.redirect.valid && canAccept) {
-    lqPtr     := lqPtr + lqAllocNum
-    lqCounter := lqCounter + io.fromMem.lcommit - lqAllocNum
-    sqPtr     := sqPtr + sqAllocNum
-    sqCounter := sqCounter + io.fromMem.scommit - sqAllocNum
+    lqPtr     := Mux1H(stop, lqCum.map(offset => lqPtr + offset))
+    lqCounter := Mux1H(stop, lqCum.map(offset => lqCounter + io.fromMem.lcommit - offset))
+    sqPtr     := Mux1H(stop, sqCum.map(offset => sqPtr + offset))
+    sqCounter := Mux1H(stop, sqCum.map(offset => sqCounter + io.fromMem.scommit - offset))
   }.otherwise {
     lqCounter := lqCounter + io.fromMem.lcommit
     sqCounter := sqCounter + io.fromMem.scommit
   }
 
-  val lqCanAccept = lqCounter >= lqAllocNum
-  val sqCanAccept = sqCounter >= sqAllocNum
-  canAccept        := lqCanAccept && sqCanAccept && !t2Update
+  // Prepare room for each possible prefix before Dispatch grants arrive.
+  val fits   = lqCum.zip(sqCum).map { case (loads, stores) =>
+    lqCounter >= loads && sqCounter >= stores
+  }
+  val enough = Mux1H(stop, fits)
+  assert(
+    enough === (lqCounter >= lqAllocNum && sqCounter >= sqAllocNum),
+    "LSQ credit selection disagrees with prefix demand",
+  )
+  canAccept        := enough && !t2Update
   io.enq.canAccept := canAccept
 
   for ((resp, i) <- io.enq.resp.zipWithIndex) {

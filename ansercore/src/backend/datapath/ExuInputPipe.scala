@@ -37,14 +37,14 @@ class ExuInputPipe(
   val exu:    ExuParams    = IssueParams.exuByIndex(0),
 ) extends Module {
   val io        = IO(new ExuInputPipeIO(params, exu))
-  val inFlushed = IssueUtils.needFlush(io.in.bits.robIdx, io.flush)
+  val inFlushed = IssueUtils.flushByIndex(io.in.bits.robIdx, io.flush)
 
   if (exu.splitUncertain || !exu.hasUncertainFu) {
     val valid = RegInit(false.B)
     val bits  = Reg(chiselTypeOf(io.out.bits))
     valid        := io.in.fire && !inFlushed
     when(io.in.fire)(bits := io.in.bits)
-    io.out.valid := valid && !IssueUtils.needFlush(bits.robIdx, io.flush)
+    io.out.valid := valid && !IssueUtils.flushByIndex(bits.robIdx, io.flush)
     io.out.bits  := bits
     io.in.ready  := true.B
     when(io.out.valid)(assert(io.out.ready, "fixed EXU input must be accepted on schedule"))
@@ -65,11 +65,11 @@ class ExuInputPipe(
     val in      = if (exu.splitUncertain) io.uncertainIn(i) else io.in
     val valid   = RegInit(false.B)
     val bits    = Reg(chiselTypeOf(out.bits))
-    val flushed = IssueUtils.needFlush(bits.robIdx, io.flush)
+    val flushed = IssueUtils.flushByIndex(bits.robIdx, io.flush)
     out.valid := valid && !flushed
     out.bits  := bits
     in.ready  := !valid || flushed
-    when(in.fire && !IssueUtils.needFlush(in.bits.robIdx, io.flush)) {
+    when(in.fire && !IssueUtils.flushByIndex(in.bits.robIdx, io.flush)) {
       valid                                         := true.B
       bits                                          := in.bits
       if (exu.memRole.nonEmpty) bits.dependency.get := IssueUtils.shiftLoadDependency(in.bits.dependency.get)

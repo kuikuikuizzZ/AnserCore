@@ -38,8 +38,9 @@ class WbDataPathIO(val params: BundleParams = BundleParams()) extends Bundle {
   val redirect          = Output(Valid(new BranchRedirect(params)))
   val fetchFault        = Output(Valid(new FetchFaultTarget(params)))
 
-  val toIntRf = Vec(IssueParams.nIntWb, Output(new RegisterWriteBundle(params.physicalRegWidth, params.xlen)))
-  val toFpRf  = Vec(IssueParams.nFpWb, Output(new RegisterWriteBundle(params.physicalRegWidth, params.xlen)))
+  val intSelect = Output(Vec(IssueParams.nIntWb, RegFileSelection.integer))
+  val toIntRf   = Vec(IssueParams.nIntWb, Output(new RegisterWriteBundle(params.physicalRegWidth, params.xlen)))
+  val toFpRf    = Vec(IssueParams.nFpWb, Output(new RegisterWriteBundle(params.physicalRegWidth, params.xlen)))
 
   /** Ports follow EXU indices: shared uncertain completion, load lanes, then STA/STD completions. */
   val toRob = Output(RobWbTopology.backend.rawPorts(params))
@@ -58,7 +59,7 @@ class WbDataPath(val params: BundleParams = BundleParams()) extends Module {
   private val nFpWb      = IssueParams.nFpWb
 
   private val flushed = VecInit((0 until nExu).map { e =>
-    IssueUtils.needFlush(io.fromExu(e).bits.robIdx, io.flush)
+    IssueUtils.flushByIndex(io.fromExu(e).bits.robIdx, io.flush)
   })
   private val valid   = VecInit((0 until nExu).map(e => io.fromExu(e).valid && !flushed(e)))
 
@@ -90,20 +91,19 @@ class WbDataPath(val params: BundleParams = BundleParams()) extends Module {
     port:    Int,
     members: Seq[ExuParams],
   ): Unit = {
-    val enabled  = VecInit(members.map(e => fpEn(e.exuIdx)))
+    val enabled       = VecInit(members.map(e => fpEn(e.exuIdx)))
     // A fixed result wins over a held result on the same port; the held result waits for arbitration.
-    val fixedReq = VecInit(members.indices.map { i =>
-      enabled(i) && !held(members(i).exuIdx)
-    })
-    val heldReq  = VecInit(members.indices.map { i =>
-      enabled(i) && held(members(i).exuIdx)
-    })
-    val fixedOH  = PriorityEncoderOH(fixedReq.asUInt)
-    val heldOH   = PriorityEncoderOH(heldReq.asUInt)
-    val winnerOH = Mux(fixedReq.asUInt.orR, fixedOH, heldOH)
-    val addr     = Mux1H(winnerOH, members.map(exu => io.fromExu(exu.exuIdx).bits.pdest))
-    val data     = Mux1H(winnerOH, members.map(exu => io.fromExu(exu.exuIdx).bits.data(0)))
-    val sink     = io.toFpRf(port)
+    val (late, fixed) = members.indices.partition(i => members(i).hasUncertainFu && !members(i).splitUncertain)
+    val priority      = fixed ++ late
+    val winnerOH      = VecInit(members.indices.map { i =>
+      val earlier = priority.takeWhile(_ != i)
+      enabled(i) && !earlier.map(enabled(_)).foldLeft(false.B)(_ || _)
+    }).asUInt
+    // The address is consumed only with wen. Use the last candidate
+    // as the default instead of waiting for its own enable.
+    val addr          = PriorityMux(winnerOH.asBools, members.map(exu => io.fromExu(exu.exuIdx).bits.pdest))
+    val data          = Mux1H(winnerOH, members.map(exu => io.fromExu(exu.exuIdx).bits.data(0)))
+    val sink          = io.toFpRf(port)
 
     sink.wen  := enabled.asUInt.orR
     sink.addr := addr
@@ -114,12 +114,20 @@ class WbDataPath(val params: BundleParams = BundleParams()) extends Module {
     }
   }
 
+  import RegFileSelection.intAddress
+  for (port <- 0 until nIntWb) {
+    io.intSelect(port) := intAddress(io.toIntRf(port).addr)
+  }
+
   def connectIntWritePort(port: Int, members: Seq[ExuParams]): Unit = {
     val requests = VecInit(members.map(e => intEn(e.exuIdx)))
     val winnerOH = PriorityEncoderOH(requests.asUInt)
-    val addr     = Mux1H(winnerOH, members.map(e => io.fromExu(e.exuIdx).bits.pdest))
+    val addr     = PriorityMux(requests, members.map(e => io.fromExu(e.exuIdx).bits.pdest))
     val data     = Mux1H(winnerOH, members.map(e => io.fromExu(e.exuIdx).bits.data(0)))
     val sink     = io.toIntRf(port)
+    if (members.size > 1) {
+      io.intSelect(port) := Mux1H(winnerOH, members.map(e => intAddress(io.fromExu(e.exuIdx).bits.pdest)))
+    }
 
     sink.wen  := requests.asUInt.orR
     sink.addr := addr
@@ -211,7 +219,7 @@ class WbDataPath(val params: BundleParams = BundleParams()) extends Module {
   // non-writing operation still handshakes and completes at ROB exactly once.
   io.fromUncertain.ready := true.B
   val u        = io.fromUncertain.bits.full
-  val accepted = io.fromUncertain.fire && !IssueUtils.needFlush(u.robIdx, io.flush)
+  val accepted = io.fromUncertain.fire && !IssueUtils.flushByIndex(u.robIdx, io.flush)
   when(accepted) {
     assert(!u.fpWen, "uncertain scalar completion cannot write the FP register file")
   }
@@ -226,7 +234,7 @@ class WbDataPath(val params: BundleParams = BundleParams()) extends Module {
   // Final load results write PRF/RegCache normally; faults or replayInst report only to ROB.
   for (lane <- io.fromLsu.indices) {
     val result   = io.fromLsu(lane)
-    val accepted = result.valid && !IssueUtils.needFlush(result.bits.robIdx, io.flush)
+    val accepted = result.valid && !IssueUtils.flushByIndex(result.bits.robIdx, io.flush)
     val writes   = accepted && !result.bits.exceptionBits.orR && !result.bits.replayInst
     val intPort  = io.toIntRf(IssueParams.lsuIntWbBase + lane)
     val fpPort   = io.toFpRf(IssueParams.lsuFpWbBase + lane)
@@ -252,7 +260,7 @@ class WbDataPath(val params: BundleParams = BundleParams()) extends Module {
     val event = io.fromLsuCompletion(lane)
     io.toRob(wbTopology.index(RobWbTopology.store(lane))).bits.fromFull(event.bits)
     io.toRob(wbTopology.index(RobWbTopology.store(lane))).valid :=
-      event.valid && !IssueUtils.needFlush(event.bits.robIdx, io.flush)
+      event.valid && !IssueUtils.flushByIndex(event.bits.robIdx, io.flush)
   }
 
 }

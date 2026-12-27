@@ -29,33 +29,34 @@ trait WakeupPipePolicy[T <: Data] {
 }
 
 object IqWakeupPipePolicy {
-  def apply(params: BundleParams): WakeupPipePolicy[IqWakeUp] = new WakeupPipePolicy[IqWakeUp] {
-    def shouldFlush(bits: IqWakeUp, stage: Int, flush: WakeupFlush): Bool = {
-      val redirectFlush = IssueUtils.needFlush(bits.robIdx, flush.redirect)
-      val loadFlush     = if (stage == 0) false.B else LoadShouldCancel(bits.loadDependency, flush.ldCancel)
-      val stageFlush    =
-        (if (stage == 1) flush.data0Fail else false.B) ||
-          (if (stage == 2) flush.data1Fail else false.B)
-      redirectFlush || loadFlush || stageFlush
-    }
+  def apply(params: BundleParams): WakeupPipePolicy[IqWakeUp] =
+    new WakeupPipePolicy[IqWakeUp] {
+      def shouldFlush(bits: IqWakeUp, stage: Int, flush: WakeupFlush): Bool = {
+        val redirectFlush = IssueUtils.flushByIndex(bits.robIdx, flush.redirect)
+        val loadFlush     = if (stage == 0) false.B else LoadShouldCancel(bits.loadDependency, flush.ldCancel)
+        val stageFlush    =
+          (if (stage == 1) flush.data0Fail else false.B) ||
+            (if (stage == 2) flush.data1Fail else false.B)
+        redirectFlush || loadFlush || stageFlush
+      }
 
-    def advance(bits: IqWakeUp, stage: Int): IqWakeUp = {
-      if (stage == 0) bits
-      else {
-        val next = WireInit(bits)
-        next.loadDependency := VecInit(
-          bits.loadDependency.map(x => (x << 1)(params.loadDependencyWidth - 1, 0))
-        )
-        next
+      def advance(bits: IqWakeUp, stage: Int): IqWakeUp = {
+        if (stage == 0) bits
+        else {
+          val next = WireInit(bits)
+          next.loadDependency := VecInit(
+            bits.loadDependency.map(x => (x << 1)(params.loadDependencyWidth - 1, 0))
+          )
+          next
+        }
       }
     }
-  }
 }
 
 object LoadWakeupPipePolicy {
   def apply(): WakeupPipePolicy[AnsLoadWakeup] = new WakeupPipePolicy[AnsLoadWakeup] {
     def shouldFlush(bits: AnsLoadWakeup, stage: Int, flush: WakeupFlush): Bool =
-      IssueUtils.needFlush(bits.robIdx, flush.redirect)
+      IssueUtils.flushByIndex(bits.robIdx, flush.redirect)
 
     def advance(bits: AnsLoadWakeup, stage: Int): AnsLoadWakeup = bits
   }
@@ -66,8 +67,9 @@ class WakeupPipe[T <: Data](
   val gen:    T,
   val policy: WakeupPipePolicy[T],
   val params: BundleParams = BundleParams(),
+  firstStage: Int          = 0,
 ) extends Module {
-  require(depth >= 0)
+  require(firstStage >= 0 && firstStage <= depth)
 
   val io = IO(new Bundle {
     val flush = Input(new WakeupFlush(params))
@@ -78,12 +80,12 @@ class WakeupPipe[T <: Data](
   if (depth == 0) {
     io.deq := io.enq
   } else {
-    val valids = io.enq.valid +: Seq.fill(depth)(RegInit(false.B))
-    val bits   = io.enq.bits +: Seq.fill(depth)(Reg(chiselTypeOf(io.enq.bits)))
+    val valids = io.enq.valid +: Seq.fill(depth - firstStage)(RegInit(false.B))
+    val bits   = io.enq.bits +: Seq.fill(depth - firstStage)(Reg(chiselTypeOf(io.enq.bits)))
 
-    for (i <- 0 until depth) {
-      valids(i + 1) := valids(i) && !policy.shouldFlush(bits(i), i, io.flush)
-      when(valids(i))(bits(i + 1) := policy.advance(bits(i), i))
+    for (i <- 0 until depth - firstStage) {
+      valids(i + 1) := valids(i) && !policy.shouldFlush(bits(i), i + firstStage, io.flush)
+      when(valids(i))(bits(i + 1) := policy.advance(bits(i), i + firstStage))
     }
 
     // Recheck the output stage so a cancellation arriving on the final cycle cannot escape.
@@ -93,22 +95,32 @@ class WakeupPipe[T <: Data](
 }
 
 /** IQ-specific policy wrapper; the shared core remains payload-agnostic. */
-class IqWakeupPipe(val depth: Int, val params: BundleParams = BundleParams()) extends Module {
+class IqWakeupPipe(val depth: Int, val params: BundleParams = BundleParams(), fromData0: Boolean = false)
+    extends Module {
   val io = IO(new Bundle {
     val flush = Input(new WakeupFlush(params))
     val enq   = Input(Valid(new IqWakeUp(params)))
     val deq   = Output(Valid(new IqWakeUp(params)))
   })
 
-  val pipe = Module(new WakeupPipe(depth, new IqWakeUp(params), IqWakeupPipePolicy(params), params))
+  val pipe = Module(
+    new WakeupPipe(
+      depth,
+      new IqWakeUp(params),
+      IqWakeupPipePolicy(params),
+      params,
+      firstStage = if (fromData0) 1 else 0,
+    )
+  )
   pipe.io.flush := io.flush
-  pipe.io.enq   := io.enq
-  io.deq        := pipe.io.deq
+  pipe.io.enq := io.enq
+  io.deq      := pipe.io.deq
 }
 
 /** One registered LSU notification stage, converted to the common IQ wakeup payload. */
-class LoadWakeupPipe(val params: BundleParams) extends Module {
-  val io = IO(new Bundle {
+class LoadWakeupPipe(val params: BundleParams, earlyFlush: Boolean = false) extends Module {
+  val nextFlush = Option.when(earlyFlush)(IO(Input(Valid(new RenameRedirect(params)))))
+  val io        = IO(new Bundle {
     val in    = Input(Valid(new AnsLoadWakeup(params)))
     val flush = Input(Valid(new RenameRedirect(params)))
     val out   = Output(Valid(new IqWakeUp(params)))
@@ -127,7 +139,17 @@ class LoadWakeupPipe(val params: BundleParams) extends Module {
   pipe.io.flush  := flush
   pipe.io.enq    := io.in
 
-  io.out.valid       := pipe.io.deq.valid
+  io.out.valid       := nextFlush
+    .map { r =>
+      val live = RegNext(
+        io.in.valid && !IssueUtils.flushByIndex(io.in.bits.robIdx, io.flush) &&
+          !IssueUtils.flushByIndex(io.in.bits.robIdx, r),
+        false.B,
+      )
+      assert(live === pipe.io.deq.valid, "load wakeup filter changed")
+      live
+    }
+    .getOrElse(pipe.io.deq.valid)
   io.out.bits        := 0.U.asTypeOf(io.out.bits)
   io.out.bits.robIdx := pipe.io.deq.bits.robIdx
   io.out.bits.pdest  := pipe.io.deq.bits.pdest
@@ -137,6 +159,9 @@ class LoadWakeupPipe(val params: BundleParams) extends Module {
 class MultiWakeupQueue(
   val latencySet: Set[Int],
   val params:     BundleParams = BundleParams(),
+  // Stage one already resides in the IQ dequeue register for positive latencies.
+  val fromData0:  Boolean      = false,
+  earlyFlush:     Boolean      = false,
 ) extends Module {
   require(latencySet.nonEmpty && latencySet.min >= 0)
   require(latencySet.max <= params.maxLatency, "wakeup latency exceeds the latency field capacity")
@@ -144,21 +169,28 @@ class MultiWakeupQueue(
   val io = IO(new Bundle {
     val flush = Input(new WakeupFlush(params))
     val enq   = Flipped(Valid(new Bundle {
-      val uop = new IqWakeUp(params)
-      val lat = UInt(log2Ceil(params.maxLatency + 1).W)
+      val uop       = new IqWakeUp(params)
+      val lat       = UInt(log2Ceil(params.maxLatency + 1).W)
+      val latencyOH = Option.when(fromData0)(UInt(latencySet.size.W))
     }))
     val deq   = Output(Valid(new IqWakeUp(params)))
   })
 
-  val sortedLat = latencySet.toSeq.sorted
-  val pipes     = sortedLat.map(d => Module(new IqWakeupPipe(d, params)))
+  val nextFlush    = Option.when(earlyFlush)(IO(Input(Valid(new RenameRedirect(params)))))
+  val killSelected = Option.when(earlyFlush && latencySet.contains(0))(IO(Input(Bool())))
+  val sortedLat    = latencySet.toSeq.sorted
+  val pipes        = sortedLat.map(d => Module(new IqWakeupPipe(d, params, fromData0 = fromData0)))
 
   pipes.zip(sortedLat).foreach { case (pipe, lat) =>
-    pipe.io.flush     := io.flush
-    pipe.io.enq.valid := io.enq.valid && io.enq.bits.lat === lat.U
+    pipe.io.flush := io.flush
+    val hit = io.enq.bits.latencyOH.map(_(sortedLat.indexOf(lat))).getOrElse(io.enq.bits.lat === lat.U)
+    pipe.io.enq.valid := (if (fromData0) hit else io.enq.valid && hit)
     pipe.io.enq.bits  := io.enq.bits.uop
   }
 
+  io.enq.bits.latencyOH.foreach(mask =>
+    assert(io.enq.valid === mask.orR, "predecoded latency must describe a valid request")
+  )
   val pipeValid = VecInit(pipes.map(_.io.deq.valid))
   val pipeBits  = VecInit(pipes.zip(sortedLat).map { case (pipe, lat) =>
     val bits = WireInit(pipe.io.deq.bits)
@@ -166,13 +198,35 @@ class MultiWakeupQueue(
     bits
   })
 
-  val merged   = Mux1H(pipeValid, pipeBits)
-  val outValid = RegInit(false.B)
-  val outBits  = Reg(new IqWakeUp(params))
+  val merged    = Mux1H(pipeValid, pipeBits)
+  val outValid  = RegInit(false.B)
+  val outBits   = Reg(new IqWakeUp(params))
   // Entry has already aged latency0 dependencies for data0; do not shift again.
-  outValid     := pipeValid.asUInt.orR && !IssueUtils.needFlush(merged.robIdx, io.flush.redirect)
+  // Positive latencies recheck redirect at their pipe output. Only the
+  // combinational zero-latency pipe needs a check at this boundary.
+  val survivors = sortedLat.zip(pipeValid).map { case (lat, valid) =>
+    if (lat == 0) valid && !IssueUtils.flushByIndex(io.enq.bits.uop.robIdx, io.flush.redirect) else valid
+  }
+  outValid     := survivors.reduce(_ || _)
+  assert(
+    survivors.reduce(_ || _) === (pipeValid.asUInt.orR && !IssueUtils.flushByIndex(merged.robIdx, io.flush.redirect)),
+    "wakeup redirect filter disagrees with selected producer",
+  )
   when(pipeValid.asUInt.orR)(outBits := merged)
-  io.deq.valid := outValid && !IssueUtils.needFlush(outBits.robIdx, io.flush.redirect)
+  val broadcast = outValid && !IssueUtils.flushByIndex(outBits.robIdx, io.flush.redirect)
+  // Check each arriving producer in parallel with the output mux. An
+  // immediate result is the same transaction as the next Data0 attempt.
+  io.deq.valid := nextFlush
+    .map { r =>
+      val live = sortedLat.indices.map { i =>
+        val kill = if (sortedLat(i) == 0) killSelected.get else IssueUtils.flushByIndex(pipeBits(i).robIdx, r)
+        survivors(i) && !kill
+      }
+      val send = RegNext(live.reduce(_ || _), false.B)
+      assert(send === broadcast, "wakeup validity changed across redirect")
+      send
+    }
+    .getOrElse(broadcast)
   io.deq.bits  := outBits
 
   when(PopCount(pipeValid) > 1.U) {
