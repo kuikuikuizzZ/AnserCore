@@ -259,6 +259,7 @@ class RobIO(val params: BundleParams, val config: RobParams) extends Bundle {
   val restoreDone            = Input(Bool())
   val commitSafeNext         = Input(Bool())
   val replaySafeNext         = Input(Bool())
+  val replayIdle             = Input(Bool())
   val recovering             = Output(Bool())
   val rabCommits             = Output(new RabCommitIO(params))
   val commits                = Output(new RobCommitIO(params, config))
@@ -267,14 +268,4 @@ class RobIO(val params: BundleParams, val config: RobParams) extends Bundle {
   val csr                    = new RobCsrIO(params)
   val robDeqPtr              = Output(new RobPtr(config))
   val debug                  = Output(new RobDebugIO(params, config))
-}
-
-/** Shared by Bank and ExceptionGen; completion identity breaks equal-cause ties deterministically. */
-private[rob] object RobFaultSelection {
-  def prefer(bits: UInt, uop: UInt, event: UInt, oldBits: UInt, oldUop: UInt, oldEvent: UInt): Bool = {
-    val rank    = ExceptionCause.rank(bits)
-    val oldRank = ExceptionCause.rank(oldBits)
-    bits.orR && (!oldBits.orR || rank < oldRank ||
-      (rank === oldRank && (uop < oldUop || (uop === oldUop && event < oldEvent))))
-  }
 }

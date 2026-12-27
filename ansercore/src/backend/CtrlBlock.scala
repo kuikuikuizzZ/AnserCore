@@ -63,6 +63,7 @@ class CtrlBlockIO(val params: BundleParams = BundleParams()) extends Bundle {
   val restoreDone               = Output(Bool())
   val commitSafeNext            = Output(Bool())
   val replaySafeNext            = Output(Bool())
+  val replayIdle                = Output(Bool())
   val redirectOut               = Output(Valid(new RenameRedirect(params)))
   val frontendRedirect          = Output(Valid(new ansercore.BackendRedirect))
   val redirectIsInterrupt       = Output(Bool())
@@ -139,6 +140,7 @@ class CtrlBlock(val params: BundleParams = BundleParams()) extends Module {
   io.restoreDone       := rename.io.restoreDone
   io.commitSafeNext    := rename.io.commitSafeNext
   io.replaySafeNext    := rename.io.replaySafeNext
+  io.replayIdle        := rename.io.replayIdle
 
   val renamePipe = Module(new RenamePipeDispatch(params))
   val dispatch   = Module(new Dispatch(params))

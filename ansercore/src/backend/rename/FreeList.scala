@@ -34,6 +34,7 @@ class FreeListIO(val params: BundleParams, val size: Int) extends Bundle {
   val cancelRecovery = Input(Bool())
   val restoreDone    = Output(Bool())
   val replaySafeNext = Output(Bool())
+  val replayIdle     = Output(Bool())
   val walk           = Input(Bool())
 
   val allocateReq    = Input(Vec(params.renameWidth, Bool()))
@@ -160,6 +161,8 @@ abstract class BaseFreeList(val size: Int, val physicalRegs: Int, params: Bundle
   io.canAllocate    := RegNext(freeRegCnt >= width.U, false.B)
   // With the head stable this edge also refreshes canAllocate, even for an empty replay.
   io.replaySafeNext := !io.cancelRecovery && !io.redirect && !restorePending && !realDoAllocate
+  // During recovery doAllocate is the raw RAB request, independent of the restore pulse.
+  io.replayIdle     := !restorePending && !lastCycleRedirect && !io.doAllocate
 
   for (i <- 0 until rabCommitWidth) {
     when(io.freeReq(i)) {

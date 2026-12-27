@@ -59,7 +59,8 @@ class AgeDetector(numEntries: Int, numEnq: Int, numDeq: Int) extends Module {
 
   def oldest(get: (Int, Int) => Bool, canIssue: UInt): UInt =
     VecInit((0 until numEntries).map { i =>
-      (VecInit((0 until numEntries).map(j => get(i, j))).asUInt | ~canIssue).andR && canIssue(i)
+      val older = VecInit((0 until numEntries).map(j => !get(i, j))).asUInt
+      canIssue(i) && !(older & canIssue).orR
     }).asUInt
 
   io.out.zip(io.canIssue).foreach { case (out, canIssue) => out := oldest(getAge, canIssue) }

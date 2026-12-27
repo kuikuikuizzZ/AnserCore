@@ -26,6 +26,7 @@ class RenameIO(val params: BundleParams = BundleParams()) extends Bundle {
   val restoreDone     = Output(Bool())
   val commitSafeNext  = Output(Bool())
   val replaySafeNext  = Output(Bool())
+  val replayIdle      = Output(Bool())
   val snapshotCreated = Output(Valid(new SnapshotCreate(params, RobParams.from(params))))
 
   val redirect     = Input(Valid(new RenameRedirect(params)))
@@ -79,6 +80,7 @@ class Rename(val params: BundleParams = BundleParams()) extends Module {
   io.commitSafeNext := ratManager.io.commitSafeNext
   io.replaySafeNext := ratManager.io.replaySafeNext &&
     intFreeList.io.replaySafeNext && fpFreeList.io.replaySafeNext
+  io.replayIdle     := ratManager.io.replayIdle && intFreeList.io.replayIdle && fpFreeList.io.replayIdle
 
   // Output DynInst buffer shared by snapshot generation and final output.
   val uops = Wire(Vec(width, new DynInst(params)))

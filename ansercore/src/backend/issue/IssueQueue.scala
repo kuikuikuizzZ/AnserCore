@@ -165,7 +165,7 @@ class IssueQueue(
       fuBusyMaskVec(d) := 0.U
     }
 
-    // ---- WbFuBusyTable：int ----
+    // ---- Integer writeback reservations ----
     // EXUs may share writeback ports, so even single-latency EXUs must emit reservation vectors.
     // The central busy table merges them for cross-cycle conflicts; data0 arbitrates same-cycle candidates.
     val intWbTableEn = exu.writesInt && exu.intWbLatencyMap.nonEmpty
@@ -183,7 +183,7 @@ class IssueQueue(
       intWbMaskVec(d) := 0.U
     }
 
-    // ---- WbFuBusyTable：fp ----
+    // ---- Floating-point writeback reservations ----
     val fpWbTableEn = exu.writesFp && exu.fpWbLatencyMap.nonEmpty
     val fpTable     = Wire(UInt(latWidth.W))
     if (fpWbTableEn) {
@@ -236,8 +236,6 @@ class IssueQueue(
     val enqOldest    = enqOldestAll(d)
     val othersOldest = othersOldestAll(d)
 
-    entries.io.enqEntryOldestSel(d)    := enqOldest
-    entries.io.othersEntryOldestSel(d) := othersOldest
     val selValid = othersOldest.valid || enqOldest.valid
     val selOH    = Cat(othersOldest.bits, Fill(numEnq, !othersOldest.valid) & enqOldest.bits)
     entries.io.deqSelOH(d).valid := selValid

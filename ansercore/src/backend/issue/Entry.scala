@@ -87,7 +87,7 @@ class Entry(
   val flushed    = IssueUtils.needFlush(status.robIdx, io.flush)
 
   def shift(dep:      Vec[UInt]): Vec[UInt]                                  = IssueUtils.shiftLoadDependency(dep)
-  def any(xs:         Seq[Bool]): Bool                                       = xs.foldLeft(false.B)(_ || _)
+  def any(xs:         Seq[Bool]): Bool                                       = if (xs.isEmpty) false.B else VecInit(xs).asUInt.orR
   def zeroSource(src: SrcStatus): Bool                                       = SrcType.isInteger(src.srcType) && src.psrc === 0.U
   def srcMatch(src: SrcStatus, pdest: UInt, intWen: Bool, fpWen: Bool): Bool =
     !zeroSource(src) && pdest === src.psrc &&
@@ -107,12 +107,15 @@ class Entry(
       else false.B
     }
     if (raw.nonEmpty) {
-      val effective = raw.zip(ws).zip(iq.wakeupSourceExuIdx).map { case ((hit, w), e) =>
+      val effective       = raw.zip(ws).zip(iq.wakeupSourceExuIdx).map { case ((hit, w), e) =>
         hit && !(cancel(e) && w.bits.is0Lat) && !LoadShouldCancel(w.bits.loadDependency, ld)
       }
-      val validHit  = any(effective)
-      val winner    = PriorityEncoderOH(Mux(validHit, VecInit(effective).asUInt, VecInit(raw).asUInt))
-      val w         = Mux1H(winner, ws.map(_.bits))
+      val validHit        = any(effective)
+      // Preserve the raw forwarding identity when every matching producer was cancelled.
+      val rawWinner       = PriorityEncoderOH(VecInit(raw).asUInt)
+      val effectiveWinner = PriorityEncoderOH(VecInit(effective).asUInt)
+      val winner          = Mux(validHit, effectiveWinner, rawWinner)
+      val w               = Mux1H(winner, ws.map(_.bits))
       result.iqRaw          := any(raw)
       result.iqValid        := validHit
       result.dependency     := w.loadDependency

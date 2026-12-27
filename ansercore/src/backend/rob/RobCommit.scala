@@ -32,18 +32,14 @@ class RobCommit(val params: BundleParams, val config: RobParams) extends Module 
   val io                      = IO(new RobCommitIOInternal(params, config))
   val deqPtr                  = RegInit(0.U.asTypeOf(new RobPtr(config)))
   val entries                 = io.candidates
-  val identities              = VecInit((0 until config.bankCount).map { slot =>
-    Cat(entries(slot).allocFlag, io.lineTag(config.rowAddrWidth - 1, 0), slot.U(config.bankAddrWidth.W))
-  })
-  val headIdentity            = identities(deqPtr.bank)
   val head                    = entries(deqPtr.bank)
   val lineMatches             = io.lineValid && io.lineTag === Cat(deqPtr.flag, deqPtr.row)
   val woken                   = RegInit(false.B)
   when(!head.valid || !head.isWfi || io.deqCount.orR)(woken := false.B)
     .elsewhen(io.wfiEvent)(woken := true.B)
   val active                  =
-    lineMatches && head.valid && headIdentity === deqPtr.toUInt && head.allEnqueued && !io.blocked && !io.criticalError && !io.nonSpecBusy
-  val eventMatch              = io.oldestException.valid && io.oldestException.bits.robIdx === headIdentity
+    lineMatches && head.valid && head.allocFlag === deqPtr.flag && head.allEnqueued && !io.blocked && !io.criticalError && !io.nonSpecBusy
+  val eventMatch              = io.oldestException.valid && io.oldestException.bits.robIdx === deqPtr.toUInt
   val event                   = io.oldestException.bits
   val fault                   = active && io.candidates(deqPtr.bank).readyForFault && eventMatch && event.exceptionBits.orR
   val replay                  =
@@ -79,16 +75,20 @@ class RobCommit(val params: BundleParams, val config: RobParams) extends Module 
   }
   io.deqPtr := deqPtr
   deqPtr := deqPtr + io.deqCount
-  val boundaryAfterRetirement = io.commits.commitValid(0) && (io.interruptPending || head.flushPipe)
-  val flushStartRobIdx        = Mux(boundaryAfterRetirement, deqPtr + io.deqCount, deqPtr)
-  val selected                = PriorityMux(io.retiredSlots.zipWithIndex.reverse.map { case (v, i) => v -> i.U })
-  val anchor                  = Mux(io.deqCount.orR, entries(selected), head)
+  // A fault or replay retains the head. Interrupt and flush boundaries retire only the head.
+  val boundaryAfterRetirement = io.retiredSlots.asUInt.orR && (io.interruptPending || head.flushPipe)
+  val flushStartRobIdx        = Mux(boundaryAfterRetirement, deqPtr.next, deqPtr)
   io.pcQuery.valid := boundaryAfterRetirement || fault || replay
-  io.pcQuery.bits.ftqPtr := anchor.ftqPtr
-  io.pcQuery.bits.ftqOffset := anchor.ftqOffset
-  io.pcQuery.bits.robIdx := Mux(io.deqCount.orR, identities(selected), headIdentity)
-  io.pcQuery.bits.successor := io.deqCount.orR
-  io.pcQuery.bits.isRvc := anchor.lastIsRvc
+  io.pcQuery.bits.ftqPtr := head.ftqPtr
+  io.pcQuery.bits.ftqOffset := head.ftqOffset
+  io.pcQuery.bits.robIdx := deqPtr.toUInt
+  io.pcQuery.bits.successor := boundaryAfterRetirement
+  io.pcQuery.bits.isRvc := head.lastIsRvc
+  when(io.pcQuery.valid) {
+    assert(active && !io.consumed(deqPtr.bank), "PC lookup requires a live retirement head")
+    assert(io.deqCount === boundaryAfterRetirement.asUInt, "PC lookup crossed a retirement boundary")
+    assert(io.retiredSlots(deqPtr.bank) === boundaryAfterRetirement, "PC lookup missed its retirement head")
+  }
   io.boundary := 0.U.asTypeOf(io.boundary)
   io.boundary.valid := fault || replay || boundaryAfterRetirement
   val b                       = io.boundary.bits

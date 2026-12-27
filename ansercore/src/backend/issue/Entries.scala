@@ -114,14 +114,9 @@ class Entries(
   }
 
   for (d <- 0 until iq.numDeq) {
-    val othersSel = io.othersEntryOldestSel(d)
-    val enqSel    = io.enqEntryOldestSel(d)
-    io.deqEntry(d).valid := othersSel.valid || enqSel.valid
-    io.deqEntry(d).bits  := Mux(
-      othersSel.valid,
-      Mux1H(othersSel.bits, issueCandidates.drop(numEnq)),
-      Mux1H(enqSel.bits, issueCandidates.take(numEnq)),
-    )
+    // The same one-hot choice updates the entry and selects its payload.
+    io.deqEntry(d).valid := io.deqSelOH(d).valid
+    io.deqEntry(d).bits  := Mux1H(io.deqSelOH(d).bits, issueCandidates)
   }
 
   // Aggregate status.

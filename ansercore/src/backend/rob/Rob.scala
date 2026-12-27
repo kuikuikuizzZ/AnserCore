@@ -52,7 +52,8 @@ class Rob(
 
   // The snapshot directory registered its selection on the broadcast edge. Both FIFOs and
   // Rename sample the same selection here; the fallback RAB head includes the entire drain.
-  val startRecovery = recoveryState === drain && !redirect && rab.io.commitEnd && io.commitSafeNext
+  // Drain blocks new retirement. Only credits registered before this cycle can remain.
+  val startRecovery = recoveryState === drain && !redirect && !rab.io.pending.orR && io.commitSafeNext
   val snapshot      = io.snapshotRestore
   val robBase       = Mux(snapshot.valid, snapshot.bits.robPtr, commit.io.deqPtr)
   io.restore             := startRecovery
@@ -84,8 +85,20 @@ class Rob(
   val commitHeadReady = commitBuffer.io.valid && commitBuffer.io.lineTag === Cat(head.flag, head.row) &&
     commitBuffer.io.consumed.asUInt === consumedPrefix.asUInt
   val finish          = active && finishPending && restoreSeen && scanDone &&
-    rab.io.walkEnd && io.replaySafeNext && commitHeadReady
+    rab.io.walkEnd && io.replayIdle && commitHeadReady
   rab.io.finish := finish
+  when(recoveryState === drain) {
+    assert(!commit.io.retiredSlots.asUInt.orR && !rab.io.commitSize.orR, "new retirement during drain")
+    assert(rab.io.commitEnd === !rab.io.pending.orR, "RAB drain budget mismatch")
+  }
+  when(active) {
+    assert(io.replayIdle === io.replaySafeNext, "replay status changed during recovery")
+  }
+  assert(!(startRecovery && finish), "restore and finish must be mutually exclusive")
+  when(finish) {
+    assert(!restoreOutstanding && !rab.io.pending.orR && !rab.io.rabCommits.isWalk, "unfinished RAB recovery")
+    assert(io.commitSafeNext && io.replaySafeNext, "rename updates still pending at recovery completion")
+  }
 
   when(boundary.io.flush.valid && io.flushAccepted)(redirectBroadcastPending := true.B)
   when(redirect) {
@@ -193,7 +206,8 @@ class Rob(
       bank.io.clear(row) := commit.io.retiredSlots(bankIndex) && commit.io.deqPtr.row === row.U
     }
 
-    val hits         = accepted.zip(pointers).map { case (fire, ptr) => fire && ptr.bank === bankIndex.U }
+    // Select the group before the shared admission grant. Only writeData.valid can modify the bank.
+    val hits         = io.enq.req.zip(pointers).map { case (req, ptr) => req.valid && ptr.bank === bankIndex.U }
     val requests     = hits.zip(io.enq.req.map(_.bits))
     val first        = PriorityMux(requests)
     val last         = PriorityMux(requests.reverse)
@@ -204,7 +218,7 @@ class Rob(
     val destCount    = Mux(continuing, previous.realDestSize, 0.U) +&
       PopCount(requests.map { case (hit, req) => hit && req.needWriteRf })
     bank.io.writeAddr := RobPtr.fromUInt(first.robIdx, config).row
-    bank.io.writeData.valid := hits.reduce(_ || _)
+    bank.io.writeData.valid := io.enq.canAcceptForDispatch && VecInit(hits).asUInt.orR
     val entry = bank.io.writeData.bits
     entry.elements.foreach { case (name, data) =>
       data := Mux(continuing, previous.elements(name), 0.U.asTypeOf(data))
@@ -294,6 +308,9 @@ class Rob(
   // Walk may span two rows; reuse the same parallel reads without widening the retirement cache.
   val walkBanks   = VecInit((0 until config.bankCount).map(i => Mux(i.U < walkPtr.bank, nextLine(i), currentLine(i))))
   val walkEntries = VecInit(walkPtrs.map(ptr => walkBanks(ptr.bank)))
+  val walkSizes   = VecInit(banks.zipWithIndex.map { case (bank, i) =>
+    Mux(i.U < walkPtr.bank, bank.io.nextWalkDestSize, bank.io.walkDestSize)
+  })
   val liveHead    = currentLine(commit.io.deqPtr.bank)
   io.pcQuery := commit.io.pcQuery
   val pcResponse = io.pcResponse.valid
@@ -319,25 +336,48 @@ class Rob(
   boundary.io.trapResponse                  <> io.csr.trapResponse
   boundary.io.flushAccepted                 := io.flushAccepted
   io.preciseBoundaryPending                 := boundary.io.boundaryProtectionActive || commit.io.boundary.valid || boundaryPcPending || redirectBroadcastPending
-  io.nonSpecHead.valid                      := liveHead.valid && liveHead.robIdx === commit.io.deqPtr.toUInt && liveHead.allEnqueued &&
-    (!liveHead.needFlush || (exceptionGen.io.out.valid &&
-      exceptionGen.io.out.bits.robIdx === commit.io.deqPtr.toUInt &&
-      !exceptionGen.io.out.bits.exceptionBits.orR && !exceptionGen.io.out.bits.replayInst)) && !recovering && !boundary.io.boundaryProtectionActive && !boundaryPcPending
-  io.nonSpecHead.bits                       := commit.io.deqPtr.toUInt
-  exceptionGen.io.redirect                  := io.redirectIn
+  // The registered head already includes prior admissions. A contiguous group becomes
+  // complete as soon as its last member is admitted, independently of the bank update mux.
+  val cachedHead     = commitBuffer.io.entries(head.bank)
+  val cachedLive     = commitBuffer.io.valid && cachedHead.valid && cachedHead.allocFlag === head.flag
+  val headAdmissions = io.enq.req.map(r => r.valid && r.bits.robIdx === head.toUInt)
+  val headCompleted  = io.enq.canAcceptForDispatch && VecInit(io.enq.req.zip(headAdmissions).map { case (r, hit) =>
+    hit && r.bits.robUopIdx +& 1.U === r.bits.group.numUops
+  }).asUInt.orR
+  val headEnqEvent   = VecInit(exceptionGen.io.enq.map(r => r.valid && r.bits.robIdx === head.toUInt)).asUInt.orR
+  val headReady      = (cachedLive && cachedHead.allEnqueued) || headCompleted
+  val headBlocked    = (cachedLive && cachedHead.needFlush) || headEnqEvent || exceptionGen.io.headWbEvent
+  val allowHead      = !recovering && !boundary.io.boundaryProtectionActive && !boundaryPcPending
+  io.nonSpecHead.valid         := allowHead && headReady && (!headBlocked || exceptionGen.io.headFlushOnly)
+  when(allowHead) {
+    val bypassReady = liveHead.valid && liveHead.robIdx === head.toUInt && liveHead.allEnqueued
+    assert(headReady === bypassReady, "head admission differs from live bank")
+    when(bypassReady) {
+      assert(headBlocked === liveHead.needFlush, "head exception differs from live bank")
+    }
+  }
+  when(io.nonSpecHead.valid) {
+    assert(!commit.io.boundary.bits.fault && !commit.io.boundary.bits.replay, "non-speculative issue crossed a fault")
+  }
+  io.nonSpecHead.bits          := commit.io.deqPtr.toUInt
+  exceptionGen.io.redirect     := io.redirectIn
   for (i <- liveWb.indices) {
     exceptionGen.io.writeback(i).valid := liveWb(i).valid
     exceptionGen.io.writeback(i).bits.fromFull(liveWb(i).bits)
   }
-  exceptionGen.io.retireBase                := commit.io.deqPtr.toUInt
-  exceptionGen.io.retireCount               := commit.io.deqCount
+  exceptionGen.io.retireBase   := commit.io.deqPtr.toUInt
+  exceptionGen.io.retiredSlots := commit.io.retiredSlots
 
   io.commits        := commit.io.commits
   io.commits.isWalk := scanFire
   for (lane <- 0 until config.walkWidth) {
     io.commits.walkValid(lane)             := io.commits.isWalk && lane.U < walkRemaining
-    io.commits.walkInfo(lane).realDestSize := walkEntries(lane).realDestSize
+    io.commits.walkInfo(lane).realDestSize := walkSizes(walkPtrs(lane).bank)
     when(io.commits.walkValid(lane)) {
+      assert(
+        io.commits.walkInfo(lane).realDestSize === walkEntries(lane).realDestSize,
+        "walk bypass changed destination count",
+      )
       assert(
         walkEntries(lane).valid && walkEntries(lane).robIdx === walkPtrs(lane).toUInt,
         "Walk crossed a missing ROB entry",

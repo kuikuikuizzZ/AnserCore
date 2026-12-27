@@ -111,6 +111,7 @@ class Backend(
   rob.io.restoreDone                     := ctrlBlock.io.restoreDone
   rob.io.commitSafeNext                  := ctrlBlock.io.commitSafeNext
   rob.io.replaySafeNext                  := ctrlBlock.io.replaySafeNext
+  rob.io.replayIdle                      := ctrlBlock.io.replayIdle
   ctrlBlock.io.robFlush                  := rob.io.flushOut
   ctrlBlock.io.robHead                   := rob.io.robDeqPtr
   ctrlBlock.io.robTail                   := rob.io.debug.enqPtr

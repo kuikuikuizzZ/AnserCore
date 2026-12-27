@@ -23,6 +23,7 @@ class RenameTableIO(val params: BundleParams, val isInteger: Boolean) extends Bu
   val restoreDone    = Output(Bool())
   val commitSafeNext = Output(Bool())
   val replaySafeNext = Output(Bool())
+  val replayIdle     = Output(Bool())
   val readPorts      =
     Vec(
       (if (isInteger) intReadPorts else fpReadPorts) * params.renameWidth,
@@ -77,6 +78,7 @@ class RenameTable(val isInteger: Boolean, val params: BundleParams = BundleParam
   io.commitSafeNext := !committing && (if (isInteger) !RegNext(committing, false.B) else true.B)
   // A pending T1 write retires on this edge. No later write may be entering the pipe.
   io.replaySafeNext := !clearSpec && !t1Redirect && !t2Redirect && !io.specWritePorts.map(_.wen).reduce(_ || _)
+  io.replayIdle     := !t1Redirect && !t2Redirect && !io.specWritePorts.map(_.wen).reduce(_ || _)
 
   val snapshotGen = Module(new SnapshotGenerator(specTable))
   snapshotGen.io.enq      := t1Snpt.snptEnq
@@ -164,6 +166,7 @@ class RenameTableManagerIO(val params: BundleParams) extends Bundle {
   val restoreDone    = Output(Bool())
   val commitSafeNext = Output(Bool())
   val replaySafeNext = Output(Bool())
+  val replayIdle     = Output(Bool())
   val rabCommits     = Input(new RabCommitIO(params))
   val snpt           = Input(new SnapshotPort(params))
 
@@ -208,6 +211,7 @@ class RenameTableManager(val params: BundleParams = BundleParams()) extends Modu
   io.restoreDone    := intRat.io.restoreDone && fpRat.io.restoreDone
   io.commitSafeNext := intRat.io.commitSafeNext && fpRat.io.commitSafeNext
   io.replaySafeNext := intRat.io.replaySafeNext && fpRat.io.replaySafeNext
+  io.replayIdle     := intRat.io.replayIdle && fpRat.io.replayIdle
   assert(intRat.io.restoreDone === fpRat.io.restoreDone, "integer and floating restores lost synchronization")
 
   intRat.io.readPorts.zip(io.intReadPorts.flatten).foreach { case (ratPort, port) =>

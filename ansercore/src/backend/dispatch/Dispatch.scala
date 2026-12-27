@@ -290,30 +290,28 @@ class Dispatch(val params: BundleParams = BundleParams()) extends Module {
 
   // All enqueue ports occupied by this lane and earlier lanes must be ready.
   // Otherwise lower-numbered ports would no longer contain older instructions.
-  val uopBlockByIQ = Wire(Vec(width, Bool()))
-  for (i <- 0 until width) {
-    uopBlockByIQ(i) := (0 until iqNum)
-      .map { iq =>
-        val cnt      = uopSelIQMatrix(i)(iq)
-        val portBusy = (0 until DispatchParams.iqList(iq).numEnq)
-          .map(e => (cnt > e.U) && !io.toIssueQueues(DispatchParams.iqEnqPort(iq, e)).ready)
-          .reduce(_ || _)
-        cnt > DispatchParams.iqList(iq).numEnq.U || portBusy
-      }
-      .reduce(_ || _)
-  }
+  val uopBlockByIQ = VecInit((0 until width).map { i =>
+    // Decode demand in parallel with port readiness. Port e is needed once at least e+1 lanes target this IQ.
+    VecInit((0 until iqNum).map { iq =>
+      val ports    = DispatchParams.iqList(iq).numEnq
+      val requests = uopSelIQ.take(i + 1).map(_(iq))
+      val busy     = VecInit((0 until ports).map { e =>
+        val needed = PopCount.atLeast(e + 1, requests)
+        needed && !io.toIssueQueues(DispatchParams.iqEnqPort(iq, e)).ready
+      })
+      PopCount.atLeast(ports + 1, requests) || busy.asUInt.orR
+    }).asUInt.orR
+  })
 
   // Resource checks.
   val isWaitForward        = VecInit(
     (0 until width).map(i => io.fromRename(i).valid && io.fromRename(i).bits.waitForward)
   )
-  val blockedByWaitForward = Wire(Vec(width, Bool()))
-  blockedByWaitForward(0) := !io.enqRob.isEmpty && isWaitForward(0)
-  for (i <- 1 until width) {
-    val previousValid = VecInit((0 until i).map(k => io.fromRename(k).valid)).asUInt.orR
-    blockedByWaitForward(i) := blockedByWaitForward(i - 1) ||
-      ((!io.enqRob.isEmpty || previousValid) && isWaitForward(i))
+  val waitBlocked          = (0 until width).map { i =>
+    val older = io.fromRename.take(i).map(_.valid)
+    isWaitForward(i) && VecInit(!io.enqRob.isEmpty +: older).asUInt.orR
   }
+  val blockedByWaitForward = VecInit((1 to width).map(i => VecInit(waitBlocked.take(i)).asUInt.orR))
 
   val isBlockBackward      =
     VecInit((0 until width).map(i => io.fromRename(i).valid && io.fromRename(i).bits.blockBackward))
@@ -334,18 +332,11 @@ class Dispatch(val params: BundleParams = BundleParams()) extends Module {
   val loadCount  = VecInit((0 until width).map(i => PopCount(loadNeed.take(i + 1))))
   val storeCount = VecInit((0 until width).map(i => PopCount(storeNeed.take(i + 1))))
 
-  val allowDispatch = Wire(Vec(width, Bool()))
-  for (i <- 0 until width) {
-    val previous   = if (i == 0) true.B else allowDispatch(i - 1)
-    val lqOk       = lsqCtrl.io.lqFreeCount > loadCount(i)
-    val sqOk       = lsqCtrl.io.sqFreeCount > storeCount(i)
-    val resourceOk = Mux(
-      loadNeed(i) && storeNeed(i),
-      lqOk && sqOk,
-      Mux(loadNeed(i), lqOk, Mux(storeNeed(i), sqOk, true.B)),
-    )
-    allowDispatch(i) := resourceOk && previous
-  }
+  // Demands only grow with position. Each nonempty prefix must leave one slot in the corresponding queue.
+  val allowDispatch = VecInit((0 until width).map { i =>
+    (!loadCount(i).orR || lsqCtrl.io.lqFreeCount > loadCount(i)) &&
+    (!storeCount(i).orR || lsqCtrl.io.sqFreeCount > storeCount(i))
+  })
 
   val thisCanActualOut = Wire(Vec(width, Bool()))
   for (i <- 0 until width) {

@@ -14,6 +14,8 @@ class RobBankIO(val params: BundleParams, val config: RobParams) extends Bundle 
   val readRowOH        = Input(UInt(config.bankEntries.W))
   val readData         = Output(new RobEntryView(params))
   val nextReadData     = Output(new RobEntryView(params))
+  val walkDestSize     = Output(UInt(params.uop.archDestCountWidth.W))
+  val nextWalkDestSize = Output(UInt(params.uop.archDestCountWidth.W))
   val commitData       = Output(new RobCommitEntry(params))
   val nextCommitData   = Output(new RobCommitEntry(params))
   val writeAddr        = Input(UInt(config.rowAddrWidth.W))
@@ -36,51 +38,33 @@ class RobBank(val params: BundleParams, val config: RobParams, val bankIndex: In
   private val wbPointers                                                    = io.writeback.map(w => RobPtr.fromUInt(w.bits.robIdx, config))
   private val wbBankHits                                                    = io.writeback.zip(wbPointers).map { case (w, p) => w.valid && p.bank === bankIndex.U }
   def complete(base: RobEntry, row: UInt, check: Boolean): (RobEntry, UInt) = {
-    val killed    = io.redirect.valid && RobPtr
+    val killed                                           = io.redirect.valid && RobPtr
       .fromUInt(identity(base, row).toUInt, config)
       .needFlush(RobPtr.fromUInt(io.redirect.bits.robIdx, config), io.redirect.bits.flushItself)
     // A final fault seals the operation; residual cancellable work is discarded by redirect.
-    val hits      =
-      io.writeback.indices.map(i =>
-        wbBankHits(i) && wbPointers(i).row === row && wbPointers(i).flag === base.allocFlag &&
-          base.valid && !killed && !base.faultFinal
-      )
-    val done      = io.writeback
-      .zip(hits)
-      .map { case (w, h) =>
-        Mux(h, w.bits.completedCount, 0.U(params.uop.wbCountWidth.W))
-      }
-      .reduce(_ | _)
-    val remaining = base.pendingWB -& done
-    val result    = WireInit(base)
+    val accepts                                          = base.valid && !killed && !base.faultFinal
+    val matches                                          = io.writeback.indices.map { i =>
+      wbBankHits(i) && wbPointers(i).row === row && wbPointers(i).flag === base.allocFlag
+    }
+    val hits                                             = matches.map(_ && accepts)
+    def anyHit(flag: RobPreparedWriteback => Bool): Bool =
+      accepts && VecInit(io.writeback.zip(matches).map { case (w, hit) => hit && flag(w.bits) }).asUInt.orR
+
+    // Every peer carries the same total. OR the masked totals once, including simultaneous reports.
+    val done   = VecInit(io.writeback.zip(hits).map { case (w, hit) =>
+      Mux(hit, w.bits.completedCount, 0.U(params.uop.wbCountWidth.W))
+    }).reduceTree(_ | _)
+    val result = WireInit(base)
     result.valid      := base.valid && !killed
-    result.pendingWB  := remaining
-    result.needFlush  := base.needFlush || io.writeback
-      .zip(hits)
-      .map { case (wb, hit) =>
-        hit && (wb.bits.exceptionBits.orR || wb.bits.replayInst || wb.bits.flushPipe)
-      }
-      .reduce(_ || _)
-    result.faultFinal := base.faultFinal || io.writeback
-      .zip(hits)
-      .map { case (wb, hit) => hit && wb.bits.faultFinal }
-      .reduce(_ || _)
-    result.flushPipe  := base.flushPipe || io.writeback
-      .zip(hits)
-      .map { case (wb, hit) => hit && wb.bits.flushPipe }
-      .reduce(_ || _)
-    result.wflags     := base.wflags || io.writeback
-      .zip(hits)
-      .map { case (wb, hit) => hit && wb.bits.writeFflags }
-      .reduce(_ || _)
-    result.fflags     := base.fflags | io.writeback
-      .zip(hits)
-      .map { case (wb, hit) => Mux(hit && wb.bits.writeFflags, wb.bits.fflags, 0.U) }
-      .reduce(_ | _)
-    result.mmio       := base.mmio || io.writeback
-      .zip(hits)
-      .map { case (wb, hit) => hit && wb.bits.mmio }
-      .reduce(_ || _)
+    result.pendingWB  := base.pendingWB -& done
+    result.needFlush  := base.needFlush || anyHit(w => w.exceptionBits.orR || w.replayInst || w.flushPipe)
+    result.faultFinal := base.faultFinal || anyHit(_.faultFinal)
+    result.flushPipe  := base.flushPipe || anyHit(_.flushPipe)
+    result.wflags     := base.wflags || anyHit(_.writeFflags)
+    result.fflags     := base.fflags | VecInit(io.writeback.zip(hits).map { case (w, hit) =>
+      Mux(hit && w.bits.writeFflags, w.bits.fflags, 0.U)
+    }).reduceTree(_ | _)
+    result.mmio       := base.mmio || anyHit(_.mmio)
     if (check) {
       when(base.valid && !killed) {
         assert(done <= base.pendingWB, "ROB completion count underflow")
@@ -142,6 +126,9 @@ class RobBank(val params: BundleParams, val config: RobParams, val bankIndex: In
   }
   val (thisData, thisCommit)                                                = refresh(rawThis, readRow)
   val (nextData, nextCommit)                                                = refresh(rawNext, nextRow)
+  // Recovery never admits new members. WB cannot change the number of destinations.
+  io.walkDestSize     := rawThis.realDestSize
+  io.nextWalkDestSize := rawNext.realDestSize
   io.commitData       := thisCommit
   io.nextCommitData   := nextCommit
   io.readData.fromStored(thisData, identity(thisData, readRow).toUInt)

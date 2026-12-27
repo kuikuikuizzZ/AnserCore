@@ -225,10 +225,8 @@ class EntriesIO(
   val data1Resp   = Vec(iq.numDeq, Flipped(Valid(new IssueEntryResponse(params))))
   val memFeedback = Option.when(iq.needsMemFeedback)(Input(Vec(iq.numDeq, new AnsMemFeedbackPorts(params))))
 
-  val deqReady             = Vec(iq.numDeq, Input(Bool()))
-  val deqSelOH             = Vec(iq.numDeq, Flipped(Valid(UInt(iq.numEntries.W))))
-  val enqEntryOldestSel    = Vec(iq.numDeq, Flipped(Valid(UInt(iq.numEnq.W))))
-  val othersEntryOldestSel = Vec(iq.numDeq, Flipped(Valid(UInt(iq.numOthers.W))))
+  val deqReady = Vec(iq.numDeq, Input(Bool()))
+  val deqSelOH = Vec(iq.numDeq, Flipped(Valid(UInt(iq.numEntries.W))))
 
   val enqEntryEnqReady = Vec(iq.numEnq, Output(Bool()))
 
