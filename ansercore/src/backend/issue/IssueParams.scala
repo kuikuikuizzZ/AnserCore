@@ -272,6 +272,14 @@ final case class IssueQueueParams(
     (if (readsInt) 0 until IssueParams.nIntWb else Seq.empty) ++
       (if (readsFp) (0 until IssueParams.nFpWb).map(_ + IssueParams.nIntWb) else Seq.empty)
 
+  /** Local indices into the queue's WB vector. A shared port can carry results from any of its producers. */
+  def wbSourcesFor(slot: Int): Seq[Int] = {
+    val ports = wbWakeUpIndices
+    ports.indices.filter { local =>
+      if (ports(local) < IssueParams.nIntWb) sourceReadsInt(slot) else sourceReadsFp(slot)
+    }
+  }
+
   def needsMemFeedback: Boolean = exus.exists(_.needsMemFeedback)
 
   def numDeq: Int = exus.size

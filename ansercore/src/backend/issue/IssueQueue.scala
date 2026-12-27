@@ -78,6 +78,15 @@ class IssueQueue(
   for (i <- 0 until numEnq) {
     enqEntryBundles(i) := makeEntryBundle(io.enq(i).bits)
     when(io.enq(i).valid) {
+      for (s <- 0 until iq.numSrc) {
+        val src = io.enq(i).bits.srcType(s)
+        if (iq.readsInt && !iq.sourceReadsInt(s)) {
+          assert(!SrcType.isInteger(src) || io.enq(i).bits.psrc(s) === 0.U, "integer source has no WB path")
+        }
+        if (iq.readsFp && !iq.sourceReadsFp(s)) {
+          assert(!SrcType.isFloating(src), "floating source has no WB path")
+        }
+      }
       for (s <- iq.numSrc until params.numSrc) {
         assert(!SrcType.isRegister(io.enq(i).bits.srcType(s)), "trimmed IQ source contains a register")
       }

@@ -199,7 +199,11 @@ class Entry(
       result.nextCancelled   := Mux1H(winner, shifted.map(dep => LoadShouldCancel(dep, io.ldCancel)))
       result.exuSource       := Mux1H(winner, iq.wakeupSourceExuIdx.map(e => (e + 1).U))
     }
-    result.wb := any(wb.map(w => w.valid && srcMatch(src, w.bits.pdest, w.bits.intWen, w.bits.fpWen)))
+    // Keep the register domain check for mixed sources, including I2F and store data.
+    result.wb := any(iq.wbSourcesFor(slot).map { index =>
+      val w = wb(index)
+      w.valid && srcMatch(src, w.bits.pdest, w.bits.intWen, w.bits.fpWen)
+    })
     result
   }
 
